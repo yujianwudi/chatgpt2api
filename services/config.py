@@ -33,7 +33,6 @@ _REMOVED_TOP_LEVEL_SETTINGS = (
     "image_preflight_token_refresh_enabled",
 )
 
-DEFAULT_BACKUP_ENCRYPT = True
 DEFAULT_BACKUP_INCLUDE = {
     "image_tasks": True,
     "editable_files": True,
@@ -164,7 +163,7 @@ def _normalize_backup_settings(value: object) -> dict[str, object]:
             "backup.rotation_keep",
             source.get("rotation_keep"),
         ),
-        "encrypt": _normalize_bool(source.get("encrypt"), DEFAULT_BACKUP_ENCRYPT),
+        "encrypt": _normalize_bool(source.get("encrypt"), False),
         "passphrase": str(source.get("passphrase") or "").strip(),
         "include": _normalize_backup_include(source.get("include")),
     })
@@ -427,10 +426,11 @@ def _validate_genbox_push_settings(settings: dict[str, object]) -> None:
 
 
 def _normalize_auth_key(value: object) -> str:
-    key = value.strip() if isinstance(value, str) else ""
-    if len(key) < 16 or key.casefold() in {"your_secret_key_here", "your_real_auth_key"}:
-        return ""
-    return key
+    return str(value or "").strip()
+
+
+def _is_invalid_auth_key(value: object) -> bool:
+    return _normalize_auth_key(value) == ""
 
 
 class ConfigStore:
@@ -442,11 +442,6 @@ class ConfigStore:
         groups_repository: AccountGroupRepository | None = None,
     ):
         self.path = path
-        if not self.auth_key:
-            raise ValueError(
-                "管理员密钥无效。请在 CHATGPT2API_AUTH_KEY 或 config.json 的 auth-key "
-                "设置至少 16 个字符的私有密钥，建议使用 openssl rand -hex 32 生成。"
-            )
         self._lock = threading.RLock()
         DATA_DIR.mkdir(parents=True, exist_ok=True)
         self._settings_repository = settings_repository or system_settings_repository
@@ -454,6 +449,15 @@ class ConfigStore:
         self.data = self._load()
         self._last_repository_refresh_at = monotonic()
         self._storage_backend: StorageBackend | None = None
+        if _is_invalid_auth_key(self.auth_key):
+            raise ValueError(
+                "❌ auth-key 未设置！\n"
+                "请按以下任意一种方式解决：\n"
+                "1. 在 Render 的 Environment 变量中添加：\n"
+                "   CHATGPT2API_AUTH_KEY = your_real_auth_key\n"
+                "2. 或者在 config.json 中填写：\n"
+                '   "auth-key": "your_real_auth_key"'
+            )
 
     @property
     def mutation_lock(self) -> threading.RLock:

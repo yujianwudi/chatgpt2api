@@ -34,7 +34,6 @@ from contracts.settings_specification import (
     numeric_setting_spec,
 )
 from services.config import (
-    DEFAULT_BACKUP_ENCRYPT,
     DEFAULT_BACKUP_INCLUDE,
     DEFAULT_GENBOX_PUSH,
     DEFAULT_IMAGE_STORAGE,
@@ -299,7 +298,7 @@ _FIELD_SPECS: dict[str, dict[str, Any]] = {
     "backup.prefix": _field_metadata("backups"),
     "backup.interval_minutes": _numeric_field_metadata("backup.interval_minutes"),
     "backup.rotation_keep": _numeric_field_metadata("backup.rotation_keep"),
-    "backup.encrypt": _field_metadata(DEFAULT_BACKUP_ENCRYPT),
+    "backup.encrypt": _field_metadata(False),
     "backup.passphrase": _field_metadata("", sensitive=True),
     **{
         f"backup.include.{key}": _field_metadata(value)
@@ -625,7 +624,7 @@ class SettingsManagementService:
                     "backup.rotation_keep",
                     backup.get("rotation_keep"),
                 ),
-                encrypt=_bool(backup.get("encrypt"), DEFAULT_BACKUP_ENCRYPT),
+                encrypt=_bool(backup.get("encrypt"), False),
                 passphrase="",
                 has_passphrase=bool(_text(stored_backup.get("passphrase"))),
                 include=BackupIncludeSettings(**{

@@ -5,7 +5,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field
 
-from api.image_inputs import parse_image_edit_request, read_image_edit_inputs
+from api.image_inputs import parse_image_edit_request, read_image_sources
 from api.support import require_identity, resolve_image_base_url
 from services.content_filter import check_request, request_shape, request_text
 from services.editable_file_task_service import (
@@ -162,24 +162,23 @@ def create_router() -> APIRouter:
             authorization: str | None = Header(default=None),
     ):
         identity = require_identity(authorization)
-        async with parse_image_edit_request(request) as (payload, image_sources, mask_sources):
-            prompt = str(payload["prompt"])
-            model = str(payload["model"])
-            validate_image_parameters(payload)
-            validate_image_output_request(
-                model,
-                payload.get("output_format"),
-                stream=bool(payload.get("stream")),
-                has_references=True,
-            )
-            call = LoggedCall(identity, "/v1/images/edits", model, "图生图", request_text=prompt)
-            attach_trace_headers(call, request)
-            call.attach_trace_metadata(payload)
-            await filter_or_log(call, prompt)
-            images, masks = await read_image_edit_inputs(image_sources, mask_sources)
-            payload["images"] = images
-            if masks:
-                payload["mask"] = masks
+        payload, image_sources, mask_sources = await parse_image_edit_request(request)
+        prompt = str(payload["prompt"])
+        model = str(payload["model"])
+        validate_image_parameters(payload)
+        validate_image_output_request(
+            model,
+            payload.get("output_format"),
+            stream=bool(payload.get("stream")),
+            has_references=True,
+        )
+        call = LoggedCall(identity, "/v1/images/edits", model, "图生图", request_text=prompt)
+        attach_trace_headers(call, request)
+        call.attach_trace_metadata(payload)
+        await filter_or_log(call, prompt)
+        payload["images"] = await read_image_sources(image_sources)
+        if mask_sources:
+            payload["mask"] = await read_image_sources(mask_sources)
         payload["base_url"] = resolve_image_base_url(request)
         return await call.run(openai_v1_image_edit.handle, payload)
 

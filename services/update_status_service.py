@@ -17,7 +17,9 @@ from utils.container_runtime import is_containerized as _in_docker
 from utils.log import logger
 
 
+GITHUB_LATEST_RELEASE_URL = "https://api.github.com/repos/yukkcat/chatgpt2api/releases/latest"
 GITHUB_RELEASES_URL = "https://github.com/yukkcat/chatgpt2api/releases"
+GITHUB_CHANGELOG_URL = "https://api.github.com/repos/yukkcat/chatgpt2api/contents/CHANGELOG.md?ref=main"
 UPDATE_CHECK_TIMEOUT_SECS = 8
 UPDATE_CHECK_MAX_BYTES = 256 * 1024
 UPDATE_CHECK_CHUNK_BYTES = 64 * 1024
@@ -34,16 +36,6 @@ _CHANGELOG_ITEM_RE = re.compile(r"^[+*-]\s+\[[^\]\n]+\]\s+\S")
 
 class UpdateCheckError(RuntimeError):
     pass
-
-
-def configured_update_repository() -> str:
-    repository = os.getenv("CHATGPT2API_UPDATE_REPOSITORY", "").strip()
-    if repository and (
-        not re.fullmatch(r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+", repository)
-        or repository.split("/", 1)[1] in {".", ".."}
-    ):
-        raise UpdateCheckError("CHATGPT2API_UPDATE_REPOSITORY 必须是 GitHub 的 owner/repo。")
-    return repository
 
 
 def _read_bounded_response(response, *, source: str) -> bytes:
@@ -69,9 +61,9 @@ def _read_bounded_response(response, *, source: str) -> bytes:
         response.close()
 
 
-def _fetch_latest_release(repository: str) -> Mapping[str, object]:
+def _fetch_latest_release() -> Mapping[str, object]:
     response = curl_requests.get(
-        f"https://api.github.com/repos/{repository}/releases/latest",
+        GITHUB_LATEST_RELEASE_URL,
         headers={
             "Accept": "application/vnd.github+json",
             "User-Agent": "chatgpt2api-update-check/3.0",
@@ -92,9 +84,9 @@ def _fetch_latest_release(repository: str) -> Mapping[str, object]:
     return decoded
 
 
-def _fetch_changelog(repository: str) -> str:
+def _fetch_changelog() -> str:
     response = curl_requests.get(
-        f"https://api.github.com/repos/{repository}/contents/CHANGELOG.md?ref=main",
+        GITHUB_CHANGELOG_URL,
         headers={
             "Accept": "application/vnd.github.raw+json",
             "User-Agent": "chatgpt2api-update-check/3.0",
@@ -227,8 +219,8 @@ class UpdateStatusService:
     def __init__(
         self,
         *,
-        fetch_release: Callable[[str], Mapping[str, object]] = _fetch_latest_release,
-        fetch_changelog: Callable[[str], str] = _fetch_changelog,
+        fetch_release: Callable[[], Mapping[str, object]] = _fetch_latest_release,
+        fetch_changelog: Callable[[], str] = _fetch_changelog,
         monotonic: Callable[[], float] = time.monotonic,
         cache_ttl_seconds: float = UPDATE_CHECK_CACHE_TTL_SECS,
     ) -> None:
@@ -266,22 +258,10 @@ class UpdateStatusService:
 
     def _check(self, current_version: str, runtime_mode: str) -> UpdateStatusView:
         current_version, current_tag = _version_parts(current_version)
-        release_page = GITHUB_RELEASES_URL
         try:
-            repository = configured_update_repository()
-            if not repository:
-                return UpdateStatusView(
-                    current_tag=current_tag,
-                    update_available=False,
-                    release_url=release_page,
-                    status_label="在线更新未配置",
-                    status_message="请使用部署工具升级，或配置当前部署的 GitHub 发布仓库。",
-                    tone="muted",
-                )
-            release_page = f"https://github.com/{repository}/releases"
             with ThreadPoolExecutor(max_workers=2, thread_name_prefix="update-check") as executor:
-                release_future = executor.submit(self._fetch_release, repository)
-                changelog_future = executor.submit(self._fetch_changelog, repository)
+                release_future = executor.submit(self._fetch_release)
+                changelog_future = executor.submit(self._fetch_changelog)
                 release = release_future.result()
                 latest_version, latest_tag = _version_parts(release.get("tag_name"))
                 try:
@@ -295,7 +275,7 @@ class UpdateStatusService:
             comparison = _compare_versions(latest_version, current_version)
             if comparison is None:
                 raise UpdateCheckError("release or current version is invalid")
-            release_url = f"{release_page}/tag/{quote(latest_tag, safe='')}"
+            release_url = f"{GITHUB_RELEASES_URL}/tag/{quote(latest_tag, safe='')}"
             if comparison > 0:
                 can_update = runtime_mode == "managed_container"
                 if can_update:
@@ -338,7 +318,7 @@ class UpdateStatusService:
             return UpdateStatusView(
                 current_tag=current_tag,
                 update_available=False,
-                release_url=release_page,
+                release_url=GITHUB_RELEASES_URL,
                 status_label="检查失败",
                 status_message=warning,
                 tone="warning",

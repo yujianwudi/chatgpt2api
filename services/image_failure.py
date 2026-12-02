@@ -333,8 +333,6 @@ def public_image_error_message(
     failure: ImageFailure,
     error: BaseException | None = None,
 ) -> str:
-    if failure.code == "task_interrupted":
-        return "The server stopped before this image task finished. Check for saved results before submitting it again."
     if failure.code == "image_output_invalid":
         return "Generated output did not meet the requested image contract; no automatic regeneration was performed."
     if failure.code == "image_poll_timeout":

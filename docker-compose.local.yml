@@ -5,7 +5,6 @@ services:
       dockerfile: Dockerfile
     image: chatgpt2api:local
     container_name: chatgpt2api-local
-    stop_grace_period: 5m
     ports:
       - "8000:80"
     volumes:
@@ -17,7 +16,7 @@ services:
     #   DATABASE_URL: postgresql://user:password@host:5432/dbname
 
     # 认证密钥 (可选，覆盖 config.json)
-    #   CHATGPT2API_AUTH_KEY: set a randomly generated private key
+    #   CHATGPT2API_AUTH_KEY: your_secret_key
 
     # 基础 URL (可选)
     #   CHATGPT2API_BASE_URL: https://your-domain.com

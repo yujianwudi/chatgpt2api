@@ -1337,9 +1337,7 @@ class AccountService:
         from curl_cffi import requests
         from services.proxy_service import proxy_settings
 
-        session = requests.Session(**proxy_settings.build_session_kwargs(
-            account=account, impersonate="chrome110", require_verified_tls=True,
-        ))
+        session = requests.Session(**proxy_settings.build_session_kwargs(account=account, impersonate="chrome110", verify=True))
         try:
             with account_processing_slot():
                 response = session.post(
@@ -1355,7 +1353,6 @@ class AccountService:
                         "client_id": self._OAUTH_CLIENT_ID,
                     },
                     timeout=60,
-                    allow_redirects=False,
                 )
             raw_text = self._safe_response_text(response)
             try:
