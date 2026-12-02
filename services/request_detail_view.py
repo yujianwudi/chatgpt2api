@@ -423,7 +423,10 @@ def _image_upscale_summary(detail: Mapping[str, Any]) -> list[str]:
         "sharp_lanczos3": "Sharp / Lanczos3",
         "pillow_lanczos": "Pillow / Lanczos",
         "realcugan": "Real-CUGAN 2× 保守档",
+        "realcugan_no_denoise": "Real-CUGAN 2× 无降噪",
         "realcugan_denoise1": "Real-CUGAN 2× 轻度降噪",
+        "realcugan_denoise2": "Real-CUGAN 2× 中度降噪",
+        "realcugan_denoise3": "Real-CUGAN 2× 强降噪",
     }
     summaries = []
     for image in detail.get("result_images") or []:
@@ -440,8 +443,8 @@ def _image_upscale_summary(detail: Mapping[str, Any]) -> list[str]:
             text = "保留原图 · " + reasons.get(report.get("reason"), "放大未完成")
         text += f' · 排队 {_int(report.get("queue_ms"))} ms / 处理 {_int(report.get("processing_ms"))} ms'
         if report.get("fallback_reason"):
-            configured_engine = report.get("configured_engine")
-            origin = "Real-CUGAN" if configured_engine in ("realcugan", "realcugan_denoise1") else "Sharp"
+            configured_engine = str(report.get("configured_engine") or "")
+            origin = "Real-CUGAN" if configured_engine.partition("_")[0] == "realcugan" else "Sharp"
             text += f' · {origin} 回退 · {reasons.get(report["fallback_reason"], "处理失败")}'
         summaries.append(text)
     return summaries

@@ -79,7 +79,14 @@ export interface Settings {
   account_processing_concurrency: number
   image_account_retry_enabled: boolean
   image_upscale_enabled: boolean
-  image_upscale_engine: 'sharp_lanczos3' | 'pillow_lanczos' | 'realcugan' | 'realcugan_denoise1'
+  image_upscale_engine:
+    | 'sharp_lanczos3'
+    | 'pillow_lanczos'
+    | 'realcugan'
+    | 'realcugan_no_denoise'
+    | 'realcugan_denoise1'
+    | 'realcugan_denoise2'
+    | 'realcugan_denoise3'
   image_upscale_fit: 'contain' | 'cover'
   image_max_account_attempts: number
   image_remove_conversation_after_result: boolean

@@ -24,7 +24,10 @@ _UPSCALE_SLOTS = threading.BoundedSemaphore(2)
 _REALCUGAN_SLOT = threading.Lock()
 _REALCUGAN_MODELS = {
     "realcugan": ("up2x-conservative", "-1"),
+    "realcugan_no_denoise": ("up2x-no-denoise", "0"),
     "realcugan_denoise1": ("up2x-denoise1x", "1"),
+    "realcugan_denoise2": ("up2x-denoise2x", "2"),
+    "realcugan_denoise3": ("up2x-denoise3x", "3"),
 }
 _FALLBACK_ENGINES = {
     **dict.fromkeys(_REALCUGAN_MODELS, ("sharp_lanczos3", "pillow_lanczos")),

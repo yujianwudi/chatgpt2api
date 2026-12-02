@@ -114,8 +114,8 @@ Inputs are limited to 32 MiB / 32 megapixels; targets to 8192 per dimension and
 32 megapixels. Encoded output is verified and capped at 64 MiB. Animated images
 and unsuccessful enlargements retain the original bytes.
 
-Real-CUGAN offers models-se 2× conservative and mild denoising profiles.
-Both profiles share one AI slot per application process and fall back immediately
+Real-CUGAN offers models-se 2× conservative, no-denoise, and denoising levels 1–3.
+All profiles share one AI slot per application process and fall back immediately
 when it is busy. Sharp normalizes the input and fits the model output to the
 requested size. The native intermediate shares
 the edge, pixel, and input-byte limits. The fallback order is Real-CUGAN, Sharp,

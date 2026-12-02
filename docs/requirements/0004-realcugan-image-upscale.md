@@ -10,9 +10,10 @@ Status: pending-verification
 ## Problem and user outcome
 
 The interpolation engines resize Image Assets without reconstructing raster
-detail. Offer the locally evaluated Real-CUGAN models-se 2× conservative and
-mild denoising profiles in the existing settings. An explicit request size
-selects the delivery canvas and the fit setting determines whether to pad or crop.
+detail. Offer the five locally evaluated Real-CUGAN models-se 2× profiles in
+the existing settings, without replacing the operator's selected engine. An
+explicit request size selects the delivery canvas; the fit setting determines
+whether to pad or crop.
 
 ## Scope and ownership
 
@@ -31,10 +32,10 @@ owners, so an ADR is unnecessary.
 
 ## Acceptance criteria and verification
 
-- Either Real-CUGAN profile persists through the current settings interface
+- Each Real-CUGAN profile persists through the current settings interface
   and is shown with its model multiplier in the console.
-- Mild denoising loads its own weights and runs in the 2× inference pass. If
-  those weights are unavailable, the Call Record identifies the fallback.
+- Each profile loads its matching weights for the 2× inference pass. If those
+  weights are unavailable, the Call Record identifies the fallback.
 - Successful processing returns the requested canvas with the existing
   PNG/JPEG/WebP, transparency, EXIF orientation and fit behavior.
 - One Real-CUGAN worker runs per application process. Busy or unavailable AI
@@ -47,13 +48,12 @@ owners, so an ADR is unnecessary.
 
 ## Verification state
 
-The isolated Python suite passed 180 tests and 21 subtests. The PostgreSQL
-maintenance case requires a dedicated database. Native smoke tests covered CPU
-inference for both profiles on Windows and WSL. The conservative profile also
-delivered a 2160 × 4560 PNG on the local GPU. The console production build passed.
-Edge verified both choices and saved and reloaded mild denoising in isolated
-SQLite at 1440 × 1000 and 390 × 844.
-The target container and operator acceptance remain to be verified.
+The five-profile change passed 204 isolated Python tests and 21 subtests,
+including native CPU inference, output formats, orientation, transparency, and
+fallback. The PostgreSQL maintenance case requires a dedicated database. The
+console production build passed. Edge verified the five choices and saved and
+reloaded level 2 in isolated SQLite at 1440 × 1000 and 390 × 844. Operator
+acceptance remains separate from these automated checks.
 
 Select Sharp or Pillow in the existing setting to roll back the engine choice.
 See the [backend map](../maps/backend-map.md) and the

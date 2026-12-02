@@ -8,7 +8,15 @@ from contracts.settings_specification import numeric_setting_spec
 
 
 LogLevel = Literal["debug", "info", "warning", "error"]
-ImageUpscaleEngine = Literal["sharp_lanczos3", "pillow_lanczos", "realcugan", "realcugan_denoise1"]
+ImageUpscaleEngine = Literal[
+    "sharp_lanczos3",
+    "pillow_lanczos",
+    "realcugan",
+    "realcugan_no_denoise",
+    "realcugan_denoise1",
+    "realcugan_denoise2",
+    "realcugan_denoise3",
+]
 DEFAULT_IMAGE_UPSCALE_ENGINE: ImageUpscaleEngine = "sharp_lanczos3"
 IMAGE_UPSCALE_ENGINES = get_args(ImageUpscaleEngine)
 ImageUpscaleFit = Literal["contain", "cover"]

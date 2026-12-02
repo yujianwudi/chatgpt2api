@@ -56,7 +56,10 @@ const settingsOptionLabels: Record<string, Record<string, string>> = {
     sharp_lanczos3: 'Sharp / Lanczos3',
     pillow_lanczos: 'Pillow / Lanczos',
     realcugan: 'Real-CUGAN 2× 保守档',
+    realcugan_no_denoise: 'Real-CUGAN 2× 无降噪',
     realcugan_denoise1: 'Real-CUGAN 2× 轻度降噪',
+    realcugan_denoise2: 'Real-CUGAN 2× 中度降噪',
+    realcugan_denoise3: 'Real-CUGAN 2× 强降噪',
   },
   'image_storage.mode': {
     local: '仅本地',

@@ -68,8 +68,9 @@ curl -fsSL https://raw.githubusercontent.com/yukkcat/chatgpt2api/main/deploy/ins
 
 从 [Real-CUGAN 官方发布页](https://github.com/nihui/realcugan-ncnn-vulkan/releases/tag/20220728)
 下载与运行环境匹配的发行包，将可执行文件、同目录的运行库（如有）和 `models-se/`
-一起解压。保守档读取 `models-se/up2x-conservative.{param,bin}`，轻度降噪档读取
-`models-se/up2x-denoise1x.{param,bin}`。Linux 下给可执行文件添加执行权限。
+一起解压。五档分别读取 `up2x-conservative`、`up2x-no-denoise`、
+`up2x-denoise1x`、`up2x-denoise2x`、`up2x-denoise3x` 的 `.param` 和
+`.bin` 文件。Linux 下给可执行文件添加执行权限。
 使用容器部署时，将解压后的目录只读挂载到容器，并设置可执行文件路径。
 
 ```yaml
@@ -89,9 +90,9 @@ services:
 
 Real-CUGAN 默认使用 CPU。需要 Vulkan GPU 推理时，确认程序可以访问设备，再将
 `REALCUGAN_GPU_ID` 设为程序枚举的非负设备编号。装好程序和模型后，在「设置 →
-基础配置 → 图片放大」开启放大，可选择「Real-CUGAN 2× 保守档」或「Real-CUGAN 2× 轻度降噪」。
-轻度降噪档在 2× 超分推理中同步降噪，请求中的 `size` 指定最终画布。调用日志详情
-显示实际使用的档位及回退原因。可将引擎切回 Sharp 或 Pillow。
+基础配置 → 图片放大」开启放大并选择 Real-CUGAN 档位。轻度、中度、强降噪档在
+一次 2× 超分推理中同步降噪；请求中的 `size` 指定最终画布。调用日志详情显示实际
+使用的档位及回退原因。可将引擎切回 Sharp 或 Pillow。
 
 ## 本地开发
 
