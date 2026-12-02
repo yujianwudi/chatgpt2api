@@ -193,7 +193,7 @@ class OAuthLoginService:
     @staticmethod
     def _exchange_code(code: str, code_verifier: str, redirect_uri: str) -> dict[str, str]:
         """调用 /api/accounts/oauth/token 用 code+verifier 换 token 三件套。"""
-        kwargs = proxy_settings.build_session_kwargs(impersonate="chrome", verify=False)
+        kwargs = proxy_settings.build_session_kwargs(impersonate="chrome", require_verified_tls=True)
         session = requests.Session(**kwargs)
         try:
             response = session.post(
@@ -214,9 +214,10 @@ class OAuthLoginService:
                     "redirect_uri": redirect_uri,
                 },
                 timeout=60,
+                allow_redirects=False,
             )
         except Exception as exc:
-            raise OAuthLoginError(f"换 token 网络异常: {exc}") from exc
+            raise OAuthLoginError(f"换 token 网络异常 ({type(exc).__name__})") from exc
         finally:
             session.close()
 
@@ -226,24 +227,7 @@ class OAuthLoginService:
             data = {}
 
         if response.status_code != 200 or not isinstance(data, dict) or not data.get("access_token"):
-            detail = ""
-            if isinstance(data, dict):
-                detail = str(data.get("error_description") or data.get("error") or data.get("message") or "")
-            if not detail:
-                try:
-                    detail = str(response.text or "")[:300]
-                except Exception:
-                    detail = ""
-            # 打到 docker logs 方便排错——OAuth 换 token 的失败原因往往只有这里能看到
-            print(
-                f"[oauth-login] /api/accounts/oauth/token rejected: "
-                f"status={response.status_code} detail={detail!r} "
-                f"raw_body={(getattr(response, 'text', '') or '')[:500]!r}",
-                flush=True,
-            )
-            raise OAuthLoginError(
-                f"OpenAI 拒绝换 token (HTTP {response.status_code}){': ' + detail if detail else ''}"
-            )
+            raise OAuthLoginError(f"OpenAI 未返回有效的 token (HTTP {response.status_code})")
 
         access_token = str(data.get("access_token") or "").strip()
         refresh_token = str(data.get("refresh_token") or "").strip()

@@ -117,6 +117,8 @@ text() {
       err_unknown_arg) printf 'Unknown argument' ;;
       err_mode) printf 'MODE must be docker or python.' ;;
       err_port) printf 'PORT must be a number.' ;;
+      err_auth_key) printf 'Use a private administrator key of at least 16 characters.' ;;
+      err_auth_key_rng) printf 'Cannot generate a random administrator key. Install openssl or supply a private key.' ;;
       err_thread_tokens) printf 'CHATGPT2API_THREAD_TOKENS must be a positive number.' ;;
       err_database_mode) printf 'Invalid database mode.' ;;
       err_postgres_password) printf 'POSTGRES_PASSWORD may only contain letters, numbers, underscores, and hyphens.' ;;
@@ -162,6 +164,8 @@ text() {
     err_unknown_arg) printf '未知参数' ;;
     err_mode) printf '运行模式只能是 docker 或 python。' ;;
     err_port) printf '端口必须是数字。' ;;
+    err_auth_key) printf '请设置至少 16 个字符的私有管理员密钥。' ;;
+    err_auth_key_rng) printf '无法生成随机管理员密钥。请安装 openssl 或指定私有密钥。' ;;
     err_not_git) printf '已存在，但不是 Git 仓库。' ;;
     err_compose) printf '未找到 docker compose 插件，请先安装 Docker Compose v2。' ;;
     info_update) printf '正在更新' ;;
@@ -417,7 +421,15 @@ generate_auth_key() {
     tr -d '-' </proc/sys/kernel/random/uuid
     return
   fi
-  date +%s%N
+  echo "[$(text prefix_error)] $(text err_auth_key_rng)" >&2
+  return 1
+}
+
+valid_auth_key() {
+  local key="$1"
+  key="${key#"${key%%[![:space:]]*}"}"
+  key="${key%"${key##*[![:space:]]}"}"
+  [[ "${#key}" -ge 16 && "${key,,}" != "your_secret_key_here" && "${key,,}" != "your_real_auth_key" ]]
 }
 
 parse_args() {
@@ -488,6 +500,11 @@ validate_inputs() {
 
   if [[ -z "${PORT}" || ! "${PORT}" =~ ^[0-9]+$ ]]; then
     echo "[$(text prefix_error)] $(text err_port)" >&2
+    exit 1
+  fi
+
+  if ! valid_auth_key "${AUTH_KEY}"; then
+    echo "[$(text prefix_error)] $(text err_auth_key)" >&2
     exit 1
   fi
 
@@ -697,7 +714,7 @@ main() {
   BRANCH="$(prompt_input "$(text prompt_branch)" "${BRANCH}")"
   configure_database
 
-  if [[ -z "${AUTH_KEY}" || "${AUTH_KEY}" == "your_secret_key_here" ]]; then
+  if [[ -z "${AUTH_KEY}" || "${AUTH_KEY,,}" == "your_secret_key_here" || "${AUTH_KEY,,}" == "your_real_auth_key" ]]; then
     AUTH_KEY="$(generate_auth_key)"
   fi
   AUTH_KEY="$(prompt_input "$(text prompt_auth)" "${AUTH_KEY}")"

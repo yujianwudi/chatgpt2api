@@ -70,7 +70,7 @@ docker compose up -d
 | OpenAI-compatible API | `http://localhost:3000/v1` |
 | Data directory | `./data` |
 
-`CHATGPT2API_AUTH_KEY` in `.env` takes precedence over `auth-key` in `config.json`. Compose uses a dedicated runtime volume for console-managed online updates. Console settings, upstream accounts, user keys, call records, and metrics are stored in the Application Database. Do not commit local `.env`, `config.json`, or `data/` files.
+`CHATGPT2API_AUTH_KEY` in `.env` takes precedence over `auth-key` in `config.json`. Use a randomly generated key of at least 16 characters. Compose uses a dedicated runtime volume, and console-managed updates require an explicit `CHATGPT2API_UPDATE_REPOSITORY`. The Application Database stores console settings, upstream accounts, user keys, call records, and metrics. Do not commit local `.env`, `config.json`, or `data/` files.
 
 ### PostgreSQL 18
 

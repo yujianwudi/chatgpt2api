@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import shutil
+import signal
 import subprocess
 import tarfile
 import tempfile
@@ -12,17 +13,19 @@ import uuid
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import Callable, Mapping
-from urllib.parse import urljoin, urlparse
+from urllib.parse import unquote, urljoin, urlparse
 
 from curl_cffi import requests as curl_requests
 
 from contracts.updates import UpdateTaskEventView, UpdateTaskView
 from services.json_file import read_json_object, write_json_file
 from services.update_status_service import (
+    UpdateCheckError,
     _compare_versions,
     _fetch_latest_release,
     _runtime_update_mode,
     _version_parts,
+    configured_update_repository,
 )
 from utils.log import logger
 
@@ -65,11 +68,24 @@ def _utc_now() -> str:
     return datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
+def _request_graceful_restart() -> None:
+    os.kill(os.getpid(), signal.SIGTERM)
+
+
 def _safe_download_url(value: object) -> str:
     raw = str(value or "").strip()
-    parsed = urlparse(raw)
-    host = str(parsed.hostname or "").lower()
-    if parsed.scheme != "https" or host not in _ALLOWED_DOWNLOAD_HOSTS:
+    try:
+        parsed = urlparse(raw)
+        trusted = (
+            parsed.scheme == "https"
+            and parsed.hostname in _ALLOWED_DOWNLOAD_HOSTS
+            and parsed.port in {None, 443}
+            and parsed.username is None
+            and parsed.password is None
+        )
+    except ValueError as exc:
+        raise UpdateInstallError("更新包下载地址无效。") from exc
+    if not trusted:
         raise UpdateInstallError("更新包下载地址无效。")
     return raw
 
@@ -98,12 +114,19 @@ class ReleaseBundleInstaller:
         release: Mapping[str, object],
         latest_tag: str,
         *,
+        repository: str,
         progress: InstallerProgress | None = None,
     ) -> None:
         if self._runtime_mode(self.root) != "managed_container":
             raise UpdateInstallError("当前运行目录不支持持久化在线更新，请使用部署工具升级。")
 
-        archive_url, checksum_url = self._asset_urls(release)
+        try:
+            trusted_repository = configured_update_repository()
+        except UpdateCheckError as exc:
+            raise UpdateInstallError(str(exc)) from exc
+        if not trusted_repository or repository != trusted_repository:
+            raise UpdateInstallError("在线更新仅安装当前配置仓库的发布包。")
+        archive_url, checksum_url = self._asset_urls(release, repository, latest_tag)
         with tempfile.TemporaryDirectory(prefix=".chatgpt2api-update-", dir=self.root) as temp_value:
             temp_dir = Path(temp_value)
             archive_path = temp_dir / UPDATE_ARCHIVE_NAME
@@ -138,7 +161,7 @@ class ReleaseBundleInstaller:
                 raise UpdateInstallError("依赖同步失败，已恢复原版本。") from exc
 
     @staticmethod
-    def _asset_urls(release: Mapping[str, object]) -> tuple[str, str]:
+    def _asset_urls(release: Mapping[str, object], repository: str, latest_tag: str) -> tuple[str, str]:
         assets = release.get("assets")
         if not isinstance(assets, list):
             assets = []
@@ -151,7 +174,21 @@ class ReleaseBundleInstaller:
         checksum_url = by_name.get(UPDATE_CHECKSUM_NAME, "")
         if not archive_url or not checksum_url:
             raise UpdateInstallError("该版本没有可用的在线更新包，请打开发布页手动更新。")
-        return _safe_download_url(archive_url), _safe_download_url(checksum_url)
+        tag = str(release.get("tag_name") or "").strip()
+        if _version_parts(tag)[1] != latest_tag or _compare_versions(tag, tag) != 0:
+            raise UpdateInstallError("更新包的发布标签无效。")
+        for url, filename in ((archive_url, UPDATE_ARCHIVE_NAME), (checksum_url, UPDATE_CHECKSUM_NAME)):
+            parsed = urlparse(_safe_download_url(url))
+            owner_path = unquote(parsed.path).split("/", 3)
+            if (
+                parsed.hostname != "github.com"
+                or parsed.query
+                or parsed.fragment
+                or "/".join(owner_path[1:3]).casefold() != repository.casefold()
+                or owner_path[3:] != [f"releases/download/{tag}/{filename}"]
+            ):
+                raise UpdateInstallError("更新包和校验文件必须属于配置仓库的同一版本。")
+        return archive_url, checksum_url
 
     @staticmethod
     def _download(url: str, destination: Path, *, max_bytes: int) -> None:
@@ -317,13 +354,13 @@ class UpdateService:
     def __init__(
         self,
         *,
-        fetch_release: Callable[[], Mapping[str, object]] = _fetch_latest_release,
+        fetch_release: Callable[[str], Mapping[str, object]] = _fetch_latest_release,
         installer: ReleaseBundleInstaller | None = None,
         runtime_mode: Callable[[Path], str] = _runtime_update_mode,
         state_path: Path | None = None,
         run_worker: Callable[[Callable[[], None]], None] | None = None,
         schedule_exit: Callable[[Callable[[], None]], None] | None = None,
-        exit_process: Callable[[int], None] = os._exit,
+        request_restart: Callable[[], None] = _request_graceful_restart,
     ) -> None:
         self._fetch_release = fetch_release
         self._installer = installer or ReleaseBundleInstaller(runtime_mode=runtime_mode)
@@ -331,7 +368,7 @@ class UpdateService:
         self._state_path = state_path or self._installer.root.joinpath("data", "update_task.json")
         self._run_worker = run_worker or self._start_worker_thread
         self._schedule_exit_callback = schedule_exit or self._schedule_exit_timer
-        self._exit_process = exit_process
+        self._request_restart = request_restart
         self._lock = threading.RLock()
         self._task: UpdateTaskView | None = None
         self._loaded = False
@@ -465,6 +502,12 @@ class UpdateService:
             return self._task
 
     def start(self, current_version: str) -> UpdateTaskView:
+        try:
+            repository = configured_update_repository()
+        except UpdateCheckError as exc:
+            raise UpdateInstallError(str(exc)) from exc
+        if not repository:
+            raise UpdateInstallError("请配置当前部署的 GitHub 发布仓库后再使用在线更新。")
         if self._runtime_mode(self._installer.root) != "managed_container":
             raise UpdateInstallError("当前部署不支持持久化在线更新，请使用部署工具升级。")
         with self._lock:
@@ -501,7 +544,7 @@ class UpdateService:
             task = self._task
 
         try:
-            self._run_worker(lambda: self._perform_task(current_version, task_id))
+            self._run_worker(lambda: self._perform_task(current_version, task_id, repository))
         except Exception as exc:
             with self._lock:
                 self._worker_active = False
@@ -519,7 +562,7 @@ class UpdateService:
                 message=message,
             )
 
-    def _perform_task(self, current_version: str, task_id: str) -> None:
+    def _perform_task(self, current_version: str, task_id: str, repository: str) -> None:
         try:
             with self._lock:
                 if self._task is None or self._task.task_id != task_id:
@@ -532,7 +575,7 @@ class UpdateService:
                     message="正在读取最新发布版本与更新资产。",
                 )
 
-            release = self._fetch_release()
+            release = self._fetch_release(repository)
             latest_version, latest_tag = _version_parts(release.get("tag_name"))
             normalized_current, current_tag = _version_parts(current_version)
             comparison = _compare_versions(latest_version, normalized_current)
@@ -554,7 +597,7 @@ class UpdateService:
 
             with self._lock:
                 self._replace_locked(latest_tag=latest_tag)
-            self._installer.install(release, latest_tag, progress=self._installer_progress)
+            self._installer.install(release, latest_tag, repository=repository, progress=self._installer_progress)
 
             with self._lock:
                 self._record_locked(
@@ -566,7 +609,7 @@ class UpdateService:
                     latest_tag=latest_tag,
                 )
                 self._restart_scheduled = True
-            self._schedule_exit_callback(lambda: self._exit_process(0))
+            self._schedule_exit_callback(self._request_restart)
         except Exception as exc:
             with self._lock:
                 self._fail_locked(exc)

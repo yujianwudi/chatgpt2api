@@ -8,14 +8,20 @@ import mimetypes
 import re
 import socket
 import threading
+from collections.abc import AsyncGenerator, AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import PurePosixPath
 from typing import Any, TypeGuard
 from urllib.parse import ParseResult, unquote, unquote_to_bytes, urljoin, urlparse
 
+from anyio import CancelScope, fail_after
 from curl_cffi import CurlOpt, requests
 from fastapi import HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
-from starlette.datastructures import UploadFile
+from python_multipart.exceptions import ParseError as FormParseError
+from starlette.datastructures import FormData, UploadFile
+from starlette.formparsers import FormParser, MultiPartException, MultiPartParser
+from starlette.requests import ClientDisconnect
 
 from utils.helper import parse_image_count
 
@@ -25,12 +31,18 @@ ImageSource = str | UploadFile | ImageInput
 MAX_IMAGE_REFERENCE_BYTES = 50 * 1024 * 1024
 MAX_IMAGE_INPUT_BYTES = 100 * 1024 * 1024
 MAX_IMAGE_INPUTS = 16
+MAX_IMAGE_MULTIPART_BYTES = 104 * 1024 * 1024
+MAX_IMAGE_JSON_BYTES = 136 * 1024 * 1024
+MAX_IMAGE_URLENCODED_BYTES = 1024 * 1024
+IMAGE_EDIT_UPLOAD_TIMEOUT_SECONDS = 90
+IMAGE_EDIT_UPLOAD_CONCURRENCY = 2
 MAX_IMAGE_REDIRECTS = 3
 IMAGE_FETCH_CONCURRENCY = 8
 IMAGE_REFERENCE_FIELDS = {"image", "image[]", "images", "images[]", "image_url", "image_url[]"}
 MASK_REFERENCE_FIELDS = {"mask", "mask[]"}
 
 _IMAGE_FETCH_SLOTS = threading.BoundedSemaphore(IMAGE_FETCH_CONCURRENCY)
+_IMAGE_EDIT_UPLOAD_SLOTS = threading.BoundedSemaphore(IMAGE_EDIT_UPLOAD_CONCURRENCY)
 
 
 def _clean(value: object, default: str = "") -> str:
@@ -177,22 +189,53 @@ def _json_mask_sources(body: dict[str, Any]) -> list[ImageSource]:
     return []
 
 
-async def parse_image_edit_request(request: Request) -> tuple[dict[str, Any], list[ImageSource], list[ImageSource]]:
-    """解析图片编辑请求：同时支持 multipart 上传和官方 JSON 图片 URL。
-    
-    返回 (payload, image_sources, mask_sources)
-    """
-    content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
-    if content_type == "application/json":
+class _ImageMultipartParser(MultiPartParser):
+    async def parse(self) -> FormData:
         try:
-            body = await request.json()
-        except json.JSONDecodeError as exc:
-            raise HTTPException(status_code=400, detail={"error": "invalid JSON body"}) from exc
-        if not isinstance(body, dict):
-            raise HTTPException(status_code=400, detail={"error": "JSON body must be an object"})
-        return _payload_from_fields(body), _json_image_sources(body), _json_mask_sources(body)
+            return await super().parse()
+        except BaseException:
+            # Starlette 1.0 only closes partially written files on MultiPartException.
+            # Request limits, disconnects and cancellation can interrupt its stream too.
+            for file in self._files_to_close_on_error:
+                file.close()
+            raise
 
-    form = await request.form()
+
+def _image_body_too_large(max_bytes: int) -> HTTPException:
+    return HTTPException(413, detail={"error": f"image edit request exceeds {max_bytes} bytes"})
+
+
+def _check_image_content_length(request: Request, max_bytes: int) -> None:
+    content_length = request.headers.get("content-length")
+    if content_length is None:
+        return
+    if not content_length.isascii() or not content_length.isdecimal():
+        raise HTTPException(400, detail={"error": "invalid Content-Length"})
+    digits = content_length.lstrip("0")
+    if len(digits) > len(str(max_bytes)) or int(digits or "0") > max_bytes:
+        raise _image_body_too_large(max_bytes)
+
+
+async def _limited_image_stream(request: Request, max_bytes: int) -> AsyncGenerator[bytes, None]:
+    received = 0
+    async for chunk in request.stream():
+        received += len(chunk)
+        if received > max_bytes:
+            raise _image_body_too_large(max_bytes)
+        yield chunk
+
+
+def _parse_json_image_edit(body_bytes: bytearray) -> tuple[dict[str, Any], list[ImageSource], list[ImageSource]]:
+    try:
+        body = json.loads(body_bytes)
+        if not isinstance(body, dict):
+            raise HTTPException(400, detail={"error": "JSON body must be an object"})
+        return _payload_from_fields(body), _json_image_sources(body), _json_mask_sources(body)
+    except (ValueError, RecursionError) as exc:
+        raise HTTPException(400, detail={"error": "invalid JSON image edit body"}) from exc
+
+
+def _parse_form_image_edit(form: FormData) -> tuple[dict[str, Any], list[ImageSource], list[ImageSource]]:
     fields: dict[str, Any] = {}
     for key in (
         "client_task_id", "prompt", "model", "n", "size", "quality",
@@ -209,6 +252,62 @@ async def parse_image_edit_request(request: Request) -> tuple[dict[str, Any], li
         elif key in MASK_REFERENCE_FIELDS:
             mask_sources.extend(_sources_from_value(value))
     return _payload_from_fields(fields), sources, mask_sources
+
+
+@asynccontextmanager
+async def parse_image_edit_request(
+    request: Request,
+) -> AsyncIterator[tuple[dict[str, Any], list[ImageSource], list[ImageSource]]]:
+    """Limit the receiving stream and own all multipart files until inputs are consumed."""
+    content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    max_bytes = {
+        "application/json": MAX_IMAGE_JSON_BYTES,
+        "multipart/form-data": MAX_IMAGE_MULTIPART_BYTES,
+    }.get(content_type, MAX_IMAGE_URLENCODED_BYTES)
+    _check_image_content_length(request, max_bytes)
+    if not _IMAGE_EDIT_UPLOAD_SLOTS.acquire(blocking=False):
+        raise HTTPException(429, detail={"error": "image edit uploads are busy"}, headers={"Retry-After": "2"})
+
+    form = None
+    try:
+        stream = _limited_image_stream(request, max_bytes)
+        try:
+            with fail_after(IMAGE_EDIT_UPLOAD_TIMEOUT_SECONDS):
+                if content_type == "application/json":
+                    body = bytearray()
+                    async for chunk in stream:
+                        body.extend(chunk)
+                elif content_type == "multipart/form-data":
+                    form = await _ImageMultipartParser(
+                        request.headers, stream, max_files=2 * MAX_IMAGE_INPUTS, max_fields=128,
+                    ).parse()
+                elif content_type == "application/x-www-form-urlencoded":
+                    form = await FormParser(request.headers, stream).parse()
+                else:
+                    form = FormData()
+        except TimeoutError as exc:
+            raise HTTPException(408, detail={"error": "image edit upload timed out"}) from exc
+        except MultiPartException as exc:
+            raise HTTPException(400, detail={"error": exc.message}) from exc
+        except (FormParseError, ClientDisconnect) as exc:
+            raise HTTPException(400, detail={"error": "invalid or incomplete image edit body"}) from exc
+
+        if form is not None:
+            try:
+                parsed = _parse_form_image_edit(form)
+            except (ValueError, RecursionError) as exc:
+                raise HTTPException(400, detail={"error": "invalid image edit form field"}) from exc
+        else:
+            parsed = await run_in_threadpool(_parse_json_image_edit, body)
+            del body
+        yield parsed
+    finally:
+        try:
+            if form is not None:
+                with CancelScope(shield=True):
+                    await form.close()
+        finally:
+            _IMAGE_EDIT_UPLOAD_SLOTS.release()
 
 
 def _extension_from_mime(mime_type: str) -> str:
@@ -426,7 +525,7 @@ def _download_image_url(url: str) -> ImageInput:
     raise HTTPException(status_code=400, detail={"error": "image_url has too many redirects"})
 
 
-async def read_image_sources(sources: list[ImageSource]) -> list[ImageInput]:
+async def read_image_sources(sources: list[ImageSource], *, max_total_bytes: int = MAX_IMAGE_INPUT_BYTES) -> list[ImageInput]:
     """读取图片来源：上传文件直接读取，URL 下载后统一返回图片元组。"""
     if len(sources) > MAX_IMAGE_INPUTS:
         raise HTTPException(status_code=400, detail={"error": f"at most {MAX_IMAGE_INPUTS} image inputs are supported"})
@@ -439,7 +538,7 @@ async def read_image_sources(sources: list[ImageSource]) -> list[ImageInput]:
         if image_bytes > MAX_IMAGE_REFERENCE_BYTES:
             raise HTTPException(status_code=400, detail={"error": "image input exceeds 50MB limit"})
         total_bytes += image_bytes
-        if total_bytes > MAX_IMAGE_INPUT_BYTES:
+        if total_bytes > max_total_bytes:
             raise HTTPException(status_code=400, detail={"error": "combined image inputs exceed 100MB limit"})
         images.append(image)
 
@@ -450,17 +549,13 @@ async def read_image_sources(sources: list[ImageSource]) -> list[ImageInput]:
         if _is_upload(source):
             image_data = bytearray()
             upload_size = 0
-            try:
-                while True:
-                    chunk = await source.read(64 * 1024)
-                    if not chunk:
-                        break
-                    upload_size += len(chunk)
-                    if upload_size > MAX_IMAGE_REFERENCE_BYTES:
-                        raise HTTPException(status_code=400, detail={"error": "image file exceeds 50MB limit"})
-                    image_data.extend(chunk)
-            finally:
-                await source.close()
+            while chunk := await source.read(64 * 1024):
+                upload_size += len(chunk)
+                if upload_size > MAX_IMAGE_REFERENCE_BYTES:
+                    raise HTTPException(status_code=400, detail={"error": "image file exceeds 50MB limit"})
+                if total_bytes + upload_size > max_total_bytes:
+                    raise HTTPException(status_code=400, detail={"error": "combined image inputs exceed 100MB limit"})
+                image_data.extend(chunk)
             image_data = bytes(image_data)
             if not image_data:
                 raise HTTPException(status_code=400, detail={"error": "image file is empty"})
@@ -470,3 +565,13 @@ async def read_image_sources(sources: list[ImageSource]) -> list[ImageInput]:
     if not images:
         raise HTTPException(status_code=400, detail={"error": "image file or image_url is required"})
     return images
+
+
+async def read_image_edit_inputs(
+    image_sources: list[ImageSource], mask_sources: list[ImageSource],
+) -> tuple[list[ImageInput], list[ImageInput]]:
+    images = await read_image_sources(image_sources)
+    if not mask_sources:
+        return images, []
+    remaining_bytes = MAX_IMAGE_INPUT_BYTES - sum(len(image[0]) for image in images)
+    return images, await read_image_sources(mask_sources, max_total_bytes=remaining_bytes)

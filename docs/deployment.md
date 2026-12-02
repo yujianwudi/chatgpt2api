@@ -10,7 +10,7 @@
 git clone https://github.com/yukkcat/chatgpt2api.git
 cd chatgpt2api
 cp .env.example .env
-# 将 .env 中的 CHATGPT2API_AUTH_KEY=your_secret_key_here 替换为私有密钥。
+# 使用 openssl rand -hex 32 生成密钥，并填入 .env 中的 CHATGPT2API_AUTH_KEY。
 test -f config.json || printf '{}\n' > config.json
 docker compose up -d
 ```
@@ -43,7 +43,9 @@ docker compose -f docker-compose.yml -f docker-compose.postgres.yml ps
 docker compose -f docker-compose.yml -f docker-compose.postgres.yml logs -f postgres app
 ```
 
-`.env` 中的 `CHATGPT2API_AUTH_KEY` 优先于 `config.json` 的 `auth-key`。若要使用 `config.json`，先删除或注释 `.env` 中的该值，再填写 `auth-key`。
+`.env` 中的 `CHATGPT2API_AUTH_KEY` 优先于 `config.json` 的 `auth-key`。若要使用 `config.json`，先删除或注释 `.env` 中的该值，再填写 `auth-key`。应用要求至少 16 个字符并拒绝已知示例值。升级前轮换不符合要求的现用密钥。
+
+图生图的同步与异步入口在读取时累计实际请求体大小。JSON 上限 136 MiB，multipart 上限 104 MiB，URL 编码表单上限 1 MiB。图片和遮罩解码后合计上限 100 MiB。单进程最多同时接收和准备两个请求，接收超过 90 秒返回 `408`，请求体超限返回 `413`。在反向代理也设置请求体上限和上传超时，尤其是启用了请求缓冲的部署。
 
 默认地址：
 
@@ -107,6 +109,8 @@ Application Database：SQLite 使用 `data/application-database.sqlite3`，Postg
 使用 `data/application-database.pgdump`。图片任务记录、PPT / PSD 文件和图片目录
 按备份设置选择；外部 WebDAV 仍需独立备份。
 
+R2 备份在权限受限的临时目录逐步生成数据库快照、压缩归档和加密副本，再以文件流上传。为快照和两个归档副本预留临时磁盘空间。加密默认为开启，已显式保存的设置继续生效。使用加密时，在系统设置配置并单独保管备份口令。上传对象的 `sha256` 元数据用于下载后的完整性核对。
+
 未配置 R2 时，应先停止服务再备份。SQLite 可以在停服后复制 `data/chatgpt2api.db`；
 PostgreSQL 必须使用 `pg_dump --format=custom`，不能用 `tar data/` 代替数据库备份。
 `config.json` 只保留 `auth-key` 等启动配置，也应单独保存：
@@ -127,9 +131,9 @@ docker compose -f docker-compose.yml -f docker-compose.postgres.yml exec -T post
 
 ### 控制台在线更新
 
-使用当前标准 Compose 部署时，版本弹窗可直接启动在线更新。后端负责下载发布包、校验 SHA-256 与更新清单、替换运行文件、同步依赖和安排容器重启；前端只展示后端任务，刷新页面或重启完成后仍可恢复任务结果。文件或依赖同步失败时会恢复旧文件，并按旧锁文件重新同步依赖。
+标准 Compose 可通过 `CHATGPT2API_UPDATE_REPOSITORY` 启用在线更新。留空时控制台提示使用部署工具升级。需要在线更新的分叉应填自己的 GitHub `owner/repo`。后端只接受该仓库同一发布标签下的更新包和校验文件，再验证 SHA-256 与清单。文件或依赖同步失败时会恢复旧文件，并按旧锁文件重新同步依赖。
 
-源码运行和没有挂载受管 `/app` 运行目录的旧容器不会显示“立即更新”，只会给出 Git 或镜像升级提示。首次切换到受管运行目录时，应先更新仓库中的 Compose 文件，再执行一次镜像升级：
+“立即更新”要求受管 `/app` 运行目录。源码和普通容器应使用 Git 或镜像升级。首次切换到受管运行目录时，先更新 Compose 文件，再执行镜像升级。
 
 ```bash
 git pull --ff-only
@@ -141,34 +145,35 @@ docker compose up -d
 
 ### 命令行升级
 
-镜像部署升级：
+先暂停入口的新任务提交，并等待监控中的活动请求和 Studio 待处理任务结束。停机前记录当前镜像摘要和提交 SHA，保留旧镜像与业务备份。标准 Compose 为终止信号留出 5 分钟，活动图片任务可在此期间写入结果，尚未开始的任务会标记为中断。Studio 中断提示会引导用户检查已保存结果再手动提交。
+
+镜像部署升级命令
 
 ```bash
 docker compose pull
 docker compose up -d
 ```
 
-本地 PostgreSQL Compose 部署升级：
+本地 PostgreSQL Compose 部署升级命令
 
 ```bash
 docker compose -f docker-compose.yml -f docker-compose.postgres.yml pull
 docker compose -f docker-compose.yml -f docker-compose.postgres.yml up -d
 ```
 
-镜像部署固定或回退版本时，在 `.env` 设置 `CHATGPT2API_IMAGE=ghcr.io/yukkcat/chatgpt2api:<tag>`，再执行对应的 `pull` 与 `up`。镜像版本变化后，入口脚本会用该镜像刷新受管运行目录；Git 检出标签只影响源码运行，不会改变 Compose 使用的镜像版本。升级后检查：
+镜像部署固定或回退版本时，在 `.env` 设置可信镜像的标签或摘要，再执行对应的 `pull` 与 `up`。升级后核对 `/version`、运行的镜像摘要、管理路由和数据库迁移记录。确认后恢复新任务入口。
 
 ```bash
 docker compose ps
 docker logs -f chatgpt2api
 ```
 
+### 验证备份可恢复
+
+1. 将备份下载到权限受限的临时目录。如对象有 `sha256` 元数据，核对下载文件的 SHA-256。加密归档使用原备份口令和 `openssl enc -d -aes-256-cbc -pbkdf2 -md sha256` 解密。可由 OpenSSL 交互读取口令。
+2. 用 `tar -tzf` 检查归档成员。把 SQLite 快照解到隔离目录，运行 `PRAGMA integrity_check`。PostgreSQL 使用与源服务器相同主版本的客户端工具，先执行 `pg_restore --list`，再用 `pg_restore --exit-on-error --no-owner --no-privileges` 导入隔离空库。
+3. 用隔离应用实例核对关键业务记录、任务索引和下载样本，记录备份时间、恢复耗时和结果。仅恢复 WebDAV 元数据的应用仍需要独立恢复外部图片文件。
+
 ## 回滚与维护
 
-先停止对应 Compose，再恢复经过验证的代码 / 镜像和备份数据；不要在运行时直接覆盖 `data/`。常用命令：
-
-```bash
-docker compose restart
-docker compose down
-```
-
-`docker image prune` 只清理未使用镜像，不会替代数据备份。
+先停止应用并验证旧版本与当前数据库结构兼容。兼容时回退应用镜像和运行目录即可保留升级后的业务写入。必须恢复数据库备份时，先另存当前数据并评估备份之后的写入，再执行恢复。验证服务与记录后恢复入口。

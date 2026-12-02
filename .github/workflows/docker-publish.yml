@@ -30,8 +30,57 @@ jobs:
 
       - name: Compile backend
         run: |
-          uv sync --frozen
-          uv run python -m compileall -q api contracts services utils main.py
+          uv sync --locked
+          uv run --no-sync python -m compileall -q api contracts services utils main.py
+
+      - name: Check release version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: test "$GITHUB_REF_NAME" = "v$(tr -d '\r\n' < VERSION)"
+
+      - name: Check database migration and HTTP boundaries
+        run: |
+          uv run --no-sync python - <<'PY'
+          import hashlib
+          import os
+          import secrets
+          from pathlib import Path
+
+          from fastapi.testclient import TestClient
+          from sqlalchemy import create_engine, inspect
+
+          from services.application_schema_migrations import run_application_migrations
+
+          engine = create_engine("sqlite://")
+          with engine.begin() as connection:
+              connection.exec_driver_sql("CREATE TABLE accounts (id INTEGER PRIMARY KEY, access_token TEXT NOT NULL)")
+              connection.exec_driver_sql("CREATE INDEX ix_accounts_access_token ON accounts (access_token)")
+              connection.exec_driver_sql("INSERT INTO accounts (access_token) VALUES (?)", ("sample",))
+              run_application_migrations(connection)
+              run_application_migrations(connection)
+              digest = hashlib.sha256(b"sample").hexdigest()
+              assert connection.exec_driver_sql("SELECT access_token_hash FROM accounts").scalar_one() == digest
+              indexes = {index["name"] for index in inspect(connection).get_indexes("accounts")}
+              assert indexes == {"ix_accounts_access_token_hash"}
+
+          database_path = Path(os.environ["RUNNER_TEMP"]) / "chatgpt2api-smoke.sqlite3"
+          os.environ["DATABASE_URL"] = f"sqlite:///{database_path}"
+          key = secrets.token_hex(24)
+          os.environ["CHATGPT2API_AUTH_KEY"] = key
+          os.environ["CHATGPT2API_UPDATE_REPOSITORY"] = ""
+
+          from api.app import create_app
+          from api.image_inputs import MAX_IMAGE_JSON_BYTES
+
+          client = TestClient(create_app())
+          auth = {"Authorization": f"Bearer {key}"}
+          assert client.get("/version").json()["version"] == Path("VERSION").read_text().strip()
+          assert client.get("/api/settings").status_code == 401
+          assert client.post("/auth/login", headers=auth).status_code == 200
+          assert client.get("/api/system/update-status", headers=auth).json()["can_update"] is False
+          for path in ("/v1/images/edits", "/api/image-tasks/edits"):
+              headers = {**auth, "Content-Type": "application/json", "Content-Length": str(MAX_IMAGE_JSON_BYTES + 1)}
+              assert client.post(path, content=b"", headers=headers).status_code == 413
+          PY
 
       - name: Set up Node.js
         uses: actions/setup-node@v4

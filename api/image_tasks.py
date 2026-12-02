@@ -4,7 +4,7 @@ from fastapi import APIRouter, Header, HTTPException, Query, Request
 from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 
-from api.image_inputs import parse_image_edit_request, read_image_sources
+from api.image_inputs import parse_image_edit_request, read_image_edit_inputs
 from api.image_task_contract import ImageTaskPage, ImageTaskRow
 from api.support import require_identity, resolve_image_base_url
 from services.content_filter import check_request
@@ -107,50 +107,49 @@ def create_router() -> APIRouter:
         authorization: str | None = Header(default=None),
     ):
         identity = require_identity(authorization)
-        payload, image_sources, mask_sources = await parse_image_edit_request(request)
-        client_task_id = str(payload.get("client_task_id") or "").strip()
-        if not client_task_id:
-            raise HTTPException(status_code=400, detail={"error": "client_task_id is required"})
-        prompt = str(payload["prompt"])
-        model = str(payload["model"])
-        validate_image_parameters(payload)
-        validate_image_output_request(
-            model,
-            payload.get("output_format"),
-            stream=bool(payload.get("stream")),
-            has_references=True,
-        )
-        await filter_or_log(LoggedCall(identity, "/api/image-tasks/edits", model, "图生图任务", request_text=prompt), prompt)
-        reservation = None
-        try:
-            reservation = await run_in_threadpool(image_task_service.reserve_submission)
-            images = await read_image_sources(image_sources)
-            masks = await read_image_sources(mask_sources) if mask_sources else None
-            return await run_in_threadpool(
-                image_task_service.submit_edit,
-                identity,
-                client_task_id=client_task_id,
-                prompt=prompt,
-                model=model,
-                n=payload.get("n", 1),
-                size=payload["size"],
-                quality=payload["quality"],
-                complexity=payload.get("complexity"),
-                output_format=payload.get("output_format"),
-                frame_count=payload.get("frame_count", MISSING_IMAGE_OPTION),
-                frame_duration_ms=payload.get("frame_duration_ms", MISSING_IMAGE_OPTION),
-                base_url=resolve_image_base_url(request),
-                images=images,
-                masks=masks,
-                reservation=reservation,
+        async with parse_image_edit_request(request) as (payload, image_sources, mask_sources):
+            client_task_id = str(payload.get("client_task_id") or "").strip()
+            if not client_task_id:
+                raise HTTPException(status_code=400, detail={"error": "client_task_id is required"})
+            prompt = str(payload["prompt"])
+            model = str(payload["model"])
+            validate_image_parameters(payload)
+            validate_image_output_request(
+                model,
+                payload.get("output_format"),
+                stream=bool(payload.get("stream")),
+                has_references=True,
             )
-        except ImageTaskQueueFullError as exc:
-            raise _queue_full_http_error(exc) from exc
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail={"error": str(exc)}) from exc
-        finally:
-            if reservation is not None:
-                reservation.rollback()
+            await filter_or_log(LoggedCall(identity, "/api/image-tasks/edits", model, "图生图任务", request_text=prompt), prompt)
+            reservation = None
+            try:
+                reservation = await run_in_threadpool(image_task_service.reserve_submission)
+                images, masks = await read_image_edit_inputs(image_sources, mask_sources)
+                return await run_in_threadpool(
+                    image_task_service.submit_edit,
+                    identity,
+                    client_task_id=client_task_id,
+                    prompt=prompt,
+                    model=model,
+                    n=payload.get("n", 1),
+                    size=payload["size"],
+                    quality=payload["quality"],
+                    complexity=payload.get("complexity"),
+                    output_format=payload.get("output_format"),
+                    frame_count=payload.get("frame_count", MISSING_IMAGE_OPTION),
+                    frame_duration_ms=payload.get("frame_duration_ms", MISSING_IMAGE_OPTION),
+                    base_url=resolve_image_base_url(request),
+                    images=images,
+                    masks=masks or None,
+                    reservation=reservation,
+                )
+            except ImageTaskQueueFullError as exc:
+                raise _queue_full_http_error(exc) from exc
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail={"error": str(exc)}) from exc
+            finally:
+                if reservation is not None:
+                    reservation.rollback()
 
     @router.post("/api/image-tasks/{task_id}/resume-poll", response_model=ImageTaskRow)
     async def resume_image_poll(

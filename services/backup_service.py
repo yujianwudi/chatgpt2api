@@ -11,11 +11,12 @@ import subprocess
 import tarfile
 import tempfile
 import threading
+from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import quote, urlencode
 
-from curl_cffi import requests
+from curl_cffi import Curl, CurlError, CurlInfo, CurlOpt, requests
 from sqlalchemy import make_url
 
 from services.application_database import database_backend_name
@@ -23,6 +24,9 @@ from services.config import DATA_DIR, config
 from services.image_storage_service import IMAGE_INDEX_FILE
 from services.image_tags_service import TAGS_FILE
 from services.storage.coordination_repository import BackupExecutionStateRepository
+
+
+BACKUP_TRANSFER_TIMEOUT_SECONDS = 30 * 60
 
 
 def _utc_now() -> datetime:
@@ -64,11 +68,11 @@ def _hmac_sha256(key: bytes, message: str) -> bytes:
     return hmac.new(key, message.encode("utf-8"), hashlib.sha256).digest()
 
 
-def _openssl_encrypt(data: bytes, passphrase: str) -> bytes:
+def _openssl_encrypt(source: Path, destination: Path, passphrase: str) -> None:
     env = dict(os.environ)
     env["CHATGPT2API_BACKUP_PASSPHRASE"] = passphrase
     try:
-        result = subprocess.run(
+        subprocess.run(
             [
                 "openssl",
                 "enc",
@@ -79,11 +83,15 @@ def _openssl_encrypt(data: bytes, passphrase: str) -> bytes:
                 "sha256",
                 "-pass",
                 "env:CHATGPT2API_BACKUP_PASSPHRASE",
+                "-in",
+                str(source),
+                "-out",
+                str(destination),
             ],
-            input=data,
-            stdout=subprocess.PIPE,
+            stdin=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
             check=True,
+            timeout=BACKUP_TRANSFER_TIMEOUT_SECONDS,
             env=env,
         )
     except FileNotFoundError as exc:
@@ -91,7 +99,8 @@ def _openssl_encrypt(data: bytes, passphrase: str) -> bytes:
     except subprocess.CalledProcessError as exc:
         detail = (exc.stderr or b"").decode("utf-8", errors="replace").strip()
         raise BackupError(f"加密备份失败：{detail or 'openssl 执行失败'}") from exc
-    return result.stdout
+    except subprocess.TimeoutExpired as exc:
+        raise BackupError("加密备份超时") from exc
 
 
 def _json_bytes(value: object) -> bytes:
@@ -134,14 +143,14 @@ class CloudflareR2Client:
         path: str,
         *,
         query: dict[str, str] | None = None,
-        body: bytes = b"",
+        payload_hash: str | None = None,
         extra_headers: dict[str, str] | None = None,
     ) -> tuple[str, dict[str, str]]:
         now = _utc_now()
         amz_date = now.strftime("%Y%m%dT%H%M%SZ")
         date_stamp = now.strftime("%Y%m%d")
         encoded_query = urlencode(sorted((query or {}).items()))
-        payload_hash = _sha256_hex(body)
+        payload_hash = payload_hash if payload_hash is not None else _sha256_hex(b"")
         host = f"{self.account_id}.r2.cloudflarestorage.com"
         headers = {
             "host": host,
@@ -190,19 +199,20 @@ class CloudflareR2Client:
         key: str = "",
         *,
         query: dict[str, str] | None = None,
-        body: bytes = b"",
-        extra_headers: dict[str, str] | None = None,
         timeout: float = 60.0,
     ):
-        object_path = f"/{self.bucket}"
-        if key:
-            object_path += f"/{quote(key.lstrip('/'), safe='/')}"
-        encoded_query, headers = self._aws_v4_headers(method, object_path, query=query, body=body, extra_headers=extra_headers)
+        object_path = self._object_path(key)
+        encoded_query, headers = self._aws_v4_headers(method, object_path, query=query)
         url = f"{self.endpoint}{object_path}"
         if encoded_query:
             url += f"?{encoded_query}"
-        response = self.session.request(method.upper(), url, headers=headers, data=body, timeout=timeout)
-        return response
+        return self.session.request(method.upper(), url, headers=headers, timeout=timeout)
+
+    def _object_path(self, key: str) -> str:
+        object_path = f"/{self.bucket}"
+        if key:
+            object_path += f"/{quote(key.lstrip('/'), safe='/')}"
+        return object_path
 
     def test_connection(self) -> dict[str, object]:
         self.validate()
@@ -211,15 +221,40 @@ class CloudflareR2Client:
             raise BackupError(f"连接 R2 失败：HTTP {response.status_code}")
         return {"ok": True, "status": int(response.status_code)}
 
-    def upload_bytes(self, key: str, payload: bytes, *, content_type: str, metadata: dict[str, str] | None = None) -> dict[str, object]:
-        headers = {"content-type": content_type}
-        if metadata:
-            for item_key, item_value in metadata.items():
-                headers[f"x-amz-meta-{item_key}"] = str(item_value)
-        response = self._request("PUT", key, body=payload, extra_headers=headers)
-        if response.status_code >= 400:
-            raise BackupError(f"上传备份失败：HTTP {response.status_code}")
-        return {"key": key, "etag": str(response.headers.get("etag") or "").strip('"')}
+    def upload_file(self, key: str, source: Path, *, metadata: dict[str, str]) -> None:
+        object_path = self._object_path(key)
+        with source.open("rb") as payload, closing(Curl()) as curl:
+            payload_hash = hashlib.file_digest(payload, "sha256").hexdigest()
+            payload.seek(0)
+            upload_headers = {
+                "content-type": "application/octet-stream",
+                **{f"x-amz-meta-{name}": value for name, value in metadata.items()},
+                "x-amz-meta-sha256": payload_hash,
+            }
+            _, headers = self._aws_v4_headers(
+                "PUT", object_path, payload_hash=payload_hash, extra_headers=upload_headers,
+            )
+            # The requests adapter buffers PUT bodies, so use libcurl's file upload.
+            curl.setopt(CurlOpt.URL, f"{self.endpoint}{object_path}")
+            curl.setopt(CurlOpt.PATH_AS_IS, 1)
+            curl.setopt(CurlOpt.UPLOAD, 1)
+            curl.setopt(CurlOpt.READDATA, payload)
+            curl.setopt(CurlOpt.INFILESIZE_LARGE, os.fstat(payload.fileno()).st_size)
+            curl.setopt(CurlOpt.HTTPHEADER, [f"{key}: {value}".encode() for key, value in headers.items()])
+            curl.setopt(CurlOpt.SSL_VERIFYPEER, 1)
+            curl.setopt(CurlOpt.SSL_VERIFYHOST, 2)
+            curl.setopt(CurlOpt.FOLLOWLOCATION, 0)
+            curl.setopt(CurlOpt.NOSIGNAL, 1)
+            curl.setopt(CurlOpt.CONNECTTIMEOUT, 10)
+            curl.setopt(CurlOpt.TIMEOUT, BACKUP_TRANSFER_TIMEOUT_SECONDS)
+            curl.setopt(CurlOpt.WRITEFUNCTION, len)
+            try:
+                curl.perform()
+            except CurlError as exc:
+                raise BackupError(f"上传备份失败（传输错误 {exc.code}）") from exc
+            status = curl.getinfo(CurlInfo.RESPONSE_CODE)
+        if not 200 <= status < 300:
+            raise BackupError(f"上传备份失败：HTTP {status}")
 
     def delete_object(self, key: str) -> None:
         response = self._request("DELETE", key, timeout=30.0)
@@ -454,32 +489,35 @@ class BackupService:
     def _run_backup_once(self, *, trigger: str) -> dict[str, object]:
         settings = config.get_backup_settings()
         client = CloudflareR2Client(settings)
-        client.validate()
-        payload_raw = self._build_backup_archive(settings, trigger=trigger)
-        encrypted = bool(settings.get("encrypt"))
-        if encrypted:
-            passphrase = _clean(settings.get("passphrase"))
-            if not passphrase:
-                raise BackupError("已启用备份加密，但未设置加密口令")
-            payload = _openssl_encrypt(payload_raw, passphrase)
-            suffix = ".tar.gz.enc"
-        else:
-            payload = payload_raw
-            suffix = ".tar.gz"
-        timestamp = _utc_now().strftime("%Y%m%dT%H%M%SZ")
-        random_tag = f"{random.randint(0, 0xFFFF):04x}"
-        object_key = f"{client.prefix.rstrip('/')}/backup-{timestamp}-{random_tag}{suffix}"
-        metadata = {
-            "created-at": _iso_now(),
-            "encrypted": "true" if encrypted else "false",
-            "trigger": trigger,
-        }
         try:
-            result = client.upload_bytes(object_key, payload, content_type="application/octet-stream", metadata=metadata)
+            client.validate()
+            encrypted = bool(settings.get("encrypt"))
+            passphrase = _clean(settings.get("passphrase"))
+            if encrypted and not passphrase:
+                raise BackupError("已启用备份加密，但未设置加密口令")
+            timestamp = _utc_now().strftime("%Y%m%dT%H%M%SZ")
+            random_tag = f"{random.randint(0, 0xFFFF):04x}"
+            suffix = ".tar.gz.enc" if encrypted else ".tar.gz"
+            object_key = f"{client.prefix.rstrip('/')}/backup-{timestamp}-{random_tag}{suffix}"
+            metadata = {
+                "created-at": _iso_now(),
+                "encrypted": "true" if encrypted else "false",
+                "trigger": trigger,
+            }
+            with tempfile.TemporaryDirectory(prefix="chatgpt2api-backup-") as temporary:
+                archive_path = Path(temporary) / "backup.tar.gz"
+                self._build_backup_archive(settings, archive_path, trigger=trigger)
+                payload = archive_path
+                if encrypted:
+                    payload = Path(temporary) / "backup.tar.gz.enc"
+                    _openssl_encrypt(archive_path, payload, passphrase)
+                    archive_path.unlink()
+                size = payload.stat().st_size
+                client.upload_file(object_key, payload, metadata=metadata)
             self._apply_rotation(client, int(settings.get("rotation_keep") or 0))
             return {
-                "key": result["key"],
-                "size": len(payload),
+                "key": object_key,
+                "size": size,
                 "encrypted": encrypted,
             }
         finally:
@@ -496,7 +534,7 @@ class BackupService:
             if key:
                 client.delete_object(key)
 
-    def _build_backup_archive(self, settings: dict[str, object], *, trigger: str) -> bytes:
+    def _build_backup_archive(self, settings: dict[str, object], destination: Path, *, trigger: str) -> None:
         include = settings.get("include") if isinstance(settings.get("include"), dict) else {}
         database_backend = database_backend_name(self._repository.database_url)
         metadata = {
@@ -507,58 +545,45 @@ class BackupService:
             "database_backend": database_backend,
             "application_database": config.get_storage_backend().get_backend_info(),
         }
-        buffer = io.BytesIO()
-        with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
+        database_name = (
+            "application-database.sqlite3" if database_backend == "sqlite" else "application-database.pgdump"
+        )
+        snapshot_path = destination.with_name(database_name)
+        self._application_database_backup(database_backend, snapshot_path)
+        with tarfile.open(destination, mode="w:gz") as archive:
             self._add_bytes_to_archive(archive, "backup-metadata.json", _json_bytes(metadata))
-            database_name = (
-                "data/application-database.sqlite3"
-                if database_backend == "sqlite"
-                else "data/application-database.pgdump"
-            )
-            self._add_bytes_to_archive(
-                archive,
-                database_name,
-                self._application_database_backup(database_backend),
-            )
+            archive.add(snapshot_path, arcname=f"data/{database_name}")
+            snapshot_path.unlink()
             if include.get("image_tasks"):
                 self._add_file_to_archive(archive, DATA_DIR / "image_tasks.json", "data/image_tasks.json")
+            if include.get("image_tasks") or include.get("images"):
                 self._add_file_to_archive(archive, IMAGE_INDEX_FILE, "data/image_index.json")
             if include.get("editable_files"):
                 self._add_directory_to_archive(archive, DATA_DIR / "files", "data/files")
             if include.get("images"):
                 self._add_file_to_archive(archive, TAGS_FILE, "data/image_tags.json")
                 self._add_directory_to_archive(archive, config.images_dir, "data/images")
-        return buffer.getvalue()
 
-    def _application_database_backup(self, backend: str) -> bytes:
+    def _application_database_backup(self, backend: str, destination: Path) -> None:
         if backend == "sqlite":
-            return self._sqlite_database_backup()
-        if backend == "postgresql":
-            return self._postgresql_database_backup()
-        raise BackupError(f"不支持备份数据库类型：{backend}")
+            self._sqlite_database_backup(destination)
+        elif backend == "postgresql":
+            self._postgresql_database_backup(destination)
+        else:
+            raise BackupError(f"不支持备份数据库类型：{backend}")
 
-    def _sqlite_database_backup(self) -> bytes:
-        temporary_path = ""
-        raw_connection = self._repository.engine.raw_connection()
+    def _sqlite_database_backup(self, destination: Path) -> None:
         try:
-            with tempfile.NamedTemporaryFile(suffix=".sqlite3", delete=False) as temporary:
-                temporary_path = temporary.name
-            destination = sqlite3.connect(temporary_path)
-            try:
-                raw_connection.driver_connection.backup(destination)
-            finally:
-                destination.close()
-            return Path(temporary_path).read_bytes()
+            with closing(self._repository.engine.raw_connection()) as raw_connection:
+                with closing(sqlite3.connect(destination)) as snapshot:
+                    raw_connection.driver_connection.backup(snapshot)
         except Exception as exc:
             raise BackupError("创建 SQLite Application Database 快照失败") from exc
-        finally:
-            raw_connection.close()
-            if temporary_path:
-                Path(temporary_path).unlink(missing_ok=True)
 
-    def _postgresql_database_backup(self) -> bytes:
+    def _postgresql_database_backup(self, destination: Path) -> None:
         url = make_url(self._repository.database_url)
-        command = ["pg_dump", "--format=custom", "--no-owner", "--no-privileges"]
+        command = ["pg_dump", "--format=custom", "--no-owner", "--no-privileges", "--no-password"]
+        command.extend(["--file", str(destination)])
         if url.host:
             command.extend(["--host", url.host])
         if url.port:
@@ -575,11 +600,12 @@ class BackupService:
         if sslmode:
             env["PGSSLMODE"] = sslmode
         try:
-            result = subprocess.run(
+            subprocess.run(
                 command,
-                stdout=subprocess.PIPE,
+                stdin=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
                 check=True,
+                timeout=BACKUP_TRANSFER_TIMEOUT_SECONDS,
                 env=env,
             )
         except FileNotFoundError as exc:
@@ -587,9 +613,10 @@ class BackupService:
         except subprocess.CalledProcessError as exc:
             detail = (exc.stderr or b"").decode("utf-8", errors="replace").strip()
             raise BackupError(f"PostgreSQL 备份失败：{detail or 'pg_dump 执行失败'}") from exc
-        if not result.stdout:
+        except subprocess.TimeoutExpired as exc:
+            raise BackupError("PostgreSQL 备份超时") from exc
+        if not destination.is_file() or not destination.stat().st_size:
             raise BackupError("PostgreSQL 备份失败：pg_dump 未输出数据")
-        return result.stdout
 
     def _add_bytes_to_archive(self, archive: tarfile.TarFile, name: str, payload: bytes) -> None:
         info = tarfile.TarInfo(name=name)
