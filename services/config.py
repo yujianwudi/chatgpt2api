@@ -8,6 +8,7 @@ from time import monotonic
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
+from contracts.settings import ImageUpscaleEngine, normalize_image_upscale_engine
 from contracts.settings_specification import (
     normalize_float_setting,
     normalize_integer_setting,
@@ -594,10 +595,9 @@ class ConfigStore:
         return _normalize_bool(self.data.get("image_upscale_enabled"), False)
 
     @property
-    def image_upscale_engine(self) -> str:
+    def image_upscale_engine(self) -> ImageUpscaleEngine:
         self.reload_if_changed()
-        value = str(self.data.get("image_upscale_engine") or "sharp_lanczos3").strip().lower()
-        return value if value in {"sharp_lanczos3", "pillow_lanczos"} else "sharp_lanczos3"
+        return normalize_image_upscale_engine(self.data.get("image_upscale_engine"))
 
     @property
     def image_upscale_fit(self) -> str:

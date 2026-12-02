@@ -64,6 +64,35 @@ curl -fsSL https://raw.githubusercontent.com/yukkcat/chatgpt2api/main/deploy/ins
 
 选择本地 PostgreSQL 时，脚本会自动生成并保存数据库密码，下载 `docker-compose.postgres.yml`，再与主 Compose 一起启动。重复运行安装脚本会复用已有密码。`CHATGPT2API_THREAD_TOKENS` 默认是 `120`，表示后端同步工作线程的并发容量，只要求正整数且不设置人为最高值；账号、代理和上游服务仍分别执行自己的并发限制。
 
+### Real-CUGAN 图片超分
+
+从 [Real-CUGAN 官方发布页](https://github.com/nihui/realcugan-ncnn-vulkan/releases/tag/20220728)
+下载与运行环境匹配的发行包，将可执行文件、同目录的运行库（如有）和 `models-se/`
+一起解压。保守档读取 `models-se/up2x-conservative.{param,bin}`，轻度降噪档读取
+`models-se/up2x-denoise1x.{param,bin}`。Linux 下给可执行文件添加执行权限。
+使用容器部署时，将解压后的目录只读挂载到容器，并设置可执行文件路径。
+
+```yaml
+services:
+  app:
+    volumes:
+      - /opt/realcugan:/opt/realcugan:ro
+    environment:
+      REALCUGAN_EXECUTABLE: /opt/realcugan/realcugan-ncnn-vulkan
+```
+
+将上面的配置保存为 Compose override，和现有 Compose 文件一同加载。Dockerfile
+提供 Linux 所需的 Vulkan loader 和 OpenMP 运行库。直接运行源码时，请在运行环境
+安装这两个库（Debian / Ubuntu 对应 `libvulkan1` 和 `libgomp1`），并先在
+`scripts/image_upscale` 执行 `npm ci --omit=dev` 安装 Sharp。可执行文件已经在
+`PATH` 中时，可以省略 `REALCUGAN_EXECUTABLE`。
+
+Real-CUGAN 默认使用 CPU。需要 Vulkan GPU 推理时，确认程序可以访问设备，再将
+`REALCUGAN_GPU_ID` 设为程序枚举的非负设备编号。装好程序和模型后，在「设置 →
+基础配置 → 图片放大」开启放大，可选择「Real-CUGAN 2× 保守档」或「Real-CUGAN 2× 轻度降噪」。
+轻度降噪档在 2× 超分推理中同步降噪，请求中的 `size` 指定最终画布。调用日志详情
+显示实际使用的档位及回退原因。可将引擎切回 Sharp 或 Pillow。
+
 ## 本地开发
 
 后端：

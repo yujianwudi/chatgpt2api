@@ -35,6 +35,8 @@ requirements may move to `archive/` after links and this index are updated.
   (`pending-verification`).
 - [`0003-account-memory-controls.md`](0003-account-memory-controls.md) — memory
   state filtering and single/batch controls (`pending-verification`).
+- [`0004-realcugan-image-upscale.md`](0004-realcugan-image-upscale.md) —
+  Real-CUGAN image enlargement (`pending-verification`).
 
 PRDs are planning evidence, never proof that the product already behaves as
 described.

@@ -55,6 +55,8 @@ const settingsOptionLabels: Record<string, Record<string, string>> = {
   image_upscale_engine: {
     sharp_lanczos3: 'Sharp / Lanczos3',
     pillow_lanczos: 'Pillow / Lanczos',
+    realcugan: 'Real-CUGAN 2× 保守档',
+    realcugan_denoise1: 'Real-CUGAN 2× 轻度降噪',
   },
   'image_storage.mode': {
     local: '仅本地',

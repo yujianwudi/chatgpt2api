@@ -93,7 +93,7 @@
           </div>
         </div>
       </div>
-      <p class="text-sm text-muted-foreground">使用 Lanczos 插值放大，不增加 AI 生成细节。比例不同时默认保留完整画面并留边，透明图使用透明边，其他图片使用白边。</p>
+      <p class="text-sm text-muted-foreground">Real-CUGAN 需要服务器安装引擎和模型。比例不同时默认保留完整画面，透明图补透明边，其他图片补白边。</p>
       <FormField label="放大引擎">
         <GroupedSelectMenu
           v-model="settings.image_upscale_engine"
@@ -113,7 +113,7 @@
           aria-label="图片放大画面适配"
           block
         />
-        <p class="text-sm text-muted-foreground">居中裁切会移除边缘内容。繁忙、超时或放大失败时返回原图，原因可在调用日志详情查看。</p>
+        <p class="text-sm text-muted-foreground">居中裁切会移除边缘内容。调用日志详情记录实际采用的引擎、耗时和回退原因。</p>
       </FormField>
     </FormSection>
 

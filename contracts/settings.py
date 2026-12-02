@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Any, Literal
+from typing import Any, Literal, cast, get_args
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -8,11 +8,20 @@ from contracts.settings_specification import numeric_setting_spec
 
 
 LogLevel = Literal["debug", "info", "warning", "error"]
-ImageUpscaleEngine = Literal["sharp_lanczos3", "pillow_lanczos"]
+ImageUpscaleEngine = Literal["sharp_lanczos3", "pillow_lanczos", "realcugan", "realcugan_denoise1"]
+DEFAULT_IMAGE_UPSCALE_ENGINE: ImageUpscaleEngine = "sharp_lanczos3"
+IMAGE_UPSCALE_ENGINES = get_args(ImageUpscaleEngine)
 ImageUpscaleFit = Literal["contain", "cover"]
 ImageStorageMode = Literal["local", "webdav", "both"]
 ProxyRuntimeClearanceMode = Literal["none", "manual", "flaresolverr"]
 SettingsFieldSource = Literal["default", "configured", "environment"]
+
+
+def normalize_image_upscale_engine(value: object) -> ImageUpscaleEngine:
+    normalized = str(value or "").strip().lower()
+    if normalized in IMAGE_UPSCALE_ENGINES:
+        return cast(ImageUpscaleEngine, normalized)
+    return DEFAULT_IMAGE_UPSCALE_ENGINE
 
 
 def _numeric_field(name: str):
@@ -196,7 +205,7 @@ class _SettingsEditableFields(_StrictModel):
     account_processing_concurrency: int = _numeric_field("account_processing_concurrency")
     image_account_retry_enabled: bool = True
     image_upscale_enabled: bool = False
-    image_upscale_engine: ImageUpscaleEngine = "sharp_lanczos3"
+    image_upscale_engine: ImageUpscaleEngine = DEFAULT_IMAGE_UPSCALE_ENGINE
     image_upscale_fit: ImageUpscaleFit = "contain"
     image_max_account_attempts: int = _numeric_field("image_max_account_attempts")
     image_remove_conversation_after_result: bool = False

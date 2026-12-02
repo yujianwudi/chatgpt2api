@@ -10,6 +10,8 @@ import threading
 from typing import Any, Iterable, Mapping
 
 from contracts.settings import (
+    DEFAULT_IMAGE_UPSCALE_ENGINE,
+    IMAGE_UPSCALE_ENGINES,
     AIReviewSettings,
     BackupIncludeSettings,
     BackupSettings,
@@ -27,6 +29,7 @@ from contracts.settings import (
     SettingsValues,
     SettingsView,
     ThirdPartyAppsSettings,
+    normalize_image_upscale_engine,
 )
 from contracts.settings_specification import (
     normalize_float_setting,
@@ -258,7 +261,7 @@ _FIELD_SPECS: dict[str, dict[str, Any]] = {
     "account_processing_concurrency": _numeric_field_metadata("account_processing_concurrency"),
     "image_account_retry_enabled": _field_metadata(True),
     "image_upscale_enabled": _field_metadata(False),
-    "image_upscale_engine": _field_metadata("sharp_lanczos3", options=("sharp_lanczos3", "pillow_lanczos")),
+    "image_upscale_engine": _field_metadata(DEFAULT_IMAGE_UPSCALE_ENGINE, options=IMAGE_UPSCALE_ENGINES),
     "image_upscale_fit": _field_metadata("contain", options=("contain", "cover")),
     "image_max_account_attempts": _numeric_field_metadata("image_max_account_attempts"),
     "image_remove_conversation_after_result": _field_metadata(False),
@@ -546,11 +549,7 @@ class SettingsManagementService:
             ),
             image_account_retry_enabled=_bool(effective.get("image_account_retry_enabled"), True),
             image_upscale_enabled=_bool(effective.get("image_upscale_enabled"), False),
-            image_upscale_engine=_enum(
-                effective.get("image_upscale_engine"),
-                "sharp_lanczos3",
-                {"sharp_lanczos3", "pillow_lanczos"},
-            ),
+            image_upscale_engine=normalize_image_upscale_engine(effective.get("image_upscale_engine")),
             image_upscale_fit=_enum(effective.get("image_upscale_fit"), "contain", {"contain", "cover"}),
             image_max_account_attempts=normalize_integer_setting(
                 "image_max_account_attempts",

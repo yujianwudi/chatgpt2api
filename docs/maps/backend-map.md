@@ -100,19 +100,27 @@ image model remain unchanged.
 
 ### Optional image enlargement
 
-`services.image_upscale_service.upscale_image_if_needed` owns interpolation,
+`services.image_upscale_service.upscale_image_if_needed` owns enhancement,
 geometry, admission, and fallback. `format_image_result` passes the request
 deadline and Call Record identifier before using the existing image-storage seam.
 SettingsManagementService projects `image_upscale_fit` (`contain` by default,
 or centered `cover`) alongside the existing enable and engine settings.
 
-Sharp and Pillow run as isolated child processes with at most two active workers
-per application process, a five-second queue wait, and a shared 60-second budget.
+Sharp, Pillow, and the optional Real-CUGAN engine run as child processes with at
+most two active jobs per application process, a five-second queue wait, and a
+shared 60-second budget.
 The request deadline further caps that budget with a two-second return reserve.
 Inputs are limited to 32 MiB / 32 megapixels; targets to 8192 per dimension and
 32 megapixels. Encoded output is verified and capped at 64 MiB. Animated images
-and unsuccessful enlargements retain the original bytes. Sharp can fall back
-once to Pillow within the same budget. No AI model is involved.
+and unsuccessful enlargements retain the original bytes.
+
+Real-CUGAN offers models-se 2× conservative and mild denoising profiles.
+Both profiles share one AI slot per application process and fall back immediately
+when it is busy. Sharp normalizes the input and fits the model output to the
+requested size. The native intermediate shares
+the edge, pixel, and input-byte limits. The fallback order is Real-CUGAN, Sharp,
+then Pillow within the same remaining budget. See the
+[deployment guide](../deployment.md#real-cugan-图片超分) for runtime setup.
 
 The service emits safe per-image diagnostics through private `_image_upscale`
 metadata. `image_output_metadata` carries this into Call Record `result_images`;

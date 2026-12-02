@@ -39,11 +39,14 @@ WORKDIR /opt/chatgpt2api
 # - git: Git 存储后端需要
 # - libpq-dev: PostgreSQL 客户端库
 # - gcc: 编译 psycopg2-binary 需要
+# - libgomp1、libvulkan1: 可选 Real-CUGAN 引擎需要
 RUN apt-get update && apt-get install -y --no-install-recommends \
     git \
     libpq-dev \
     postgresql-client \
     gcc \
+    libgomp1 \
+    libvulkan1 \
     openssl \
     tzdata \
     && rm -rf /var/lib/apt/lists/*

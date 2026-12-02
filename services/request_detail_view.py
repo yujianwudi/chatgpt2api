@@ -414,8 +414,17 @@ def _image_upscale_summary(detail: Mapping[str, Any]) -> list[str]:
         "processing_timeout": "放大处理超时", "runtime_unavailable": "引擎不可用",
         "engine_failed": "引擎处理失败", "invalid_output": "输出校验失败",
         "output_byte_limit": "输出文件过大",
+        "realcugan_busy": "Real-CUGAN 正在处理其他图片",
+        "realcugan_intermediate_limit": "Real-CUGAN 中间图超过处理上限",
+        "realcugan_model_unavailable": "Real-CUGAN 模型文件缺失",
+        "realcugan_device_invalid": "Real-CUGAN 设备编号无效",
     }
-    engines = {"sharp_lanczos3": "Sharp / Lanczos3", "pillow_lanczos": "Pillow / Lanczos"}
+    engines = {
+        "sharp_lanczos3": "Sharp / Lanczos3",
+        "pillow_lanczos": "Pillow / Lanczos",
+        "realcugan": "Real-CUGAN 2× 保守档",
+        "realcugan_denoise1": "Real-CUGAN 2× 轻度降噪",
+    }
     summaries = []
     for image in detail.get("result_images") or []:
         if not isinstance(image, Mapping) or not isinstance(image.get("upscale"), Mapping):
@@ -431,7 +440,9 @@ def _image_upscale_summary(detail: Mapping[str, Any]) -> list[str]:
             text = "保留原图 · " + reasons.get(report.get("reason"), "放大未完成")
         text += f' · 排队 {_int(report.get("queue_ms"))} ms / 处理 {_int(report.get("processing_ms"))} ms'
         if report.get("fallback_reason"):
-            text += " · Sharp 回退：" + reasons.get(report["fallback_reason"], "处理失败")
+            configured_engine = report.get("configured_engine")
+            origin = "Real-CUGAN" if configured_engine in ("realcugan", "realcugan_denoise1") else "Sharp"
+            text += f' · {origin} 回退 · {reasons.get(report["fallback_reason"], "处理失败")}'
         summaries.append(text)
     return summaries
 
