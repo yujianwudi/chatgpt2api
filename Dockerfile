@@ -67,11 +67,15 @@ COPY --from=image-upscale-build /usr/local/bin/node /usr/local/bin/node
 COPY --from=image-upscale-build /app/scripts/image_upscale/node_modules ./scripts/image_upscale/node_modules
 COPY --from=web-build /app/web-vue/dist ./web_dist
 COPY deploy/docker-entrypoint.sh /usr/local/bin/chatgpt2api-entrypoint
+COPY deploy/healthcheck.py /usr/local/bin/chatgpt2api-healthcheck.py
 RUN chmod 0755 /usr/local/bin/chatgpt2api-entrypoint
 
 WORKDIR /app
 
 EXPOSE 80
+
+HEALTHCHECK --interval=15s --timeout=8s --start-period=120s --retries=3 \
+    CMD ["python", "-I", "-B", "/usr/local/bin/chatgpt2api-healthcheck.py"]
 
 ENTRYPOINT ["chatgpt2api-entrypoint"]
 CMD ["uv", "run", "--frozen", "--no-dev", "--no-sync", "uvicorn", "main:app", "--host", "0.0.0.0", "--port", "80", "--access-log"]

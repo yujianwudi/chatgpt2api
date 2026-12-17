@@ -21,6 +21,22 @@ Routers authenticate, validate transport contracts, translate expected domain
 errors to HTTP responses, and call an owning service. They must not become a
 second implementation of service state transitions.
 
+### Runtime readiness
+
+The application lifespan runs one [RuntimeHealth](../../services/runtime_health.py)
+sampler per app. It checks default worker capacity and asks `AccountService`
+for a bounded state-lock probe. `GET /readyz` reads the most recent result
+without waiting for a worker. `GET /version` remains a liveness response.
+A sustained failure rejects new POSTs on the AI and Image Task routers before
+submission, not existing operations. No thread stacks are returned over HTTP.
+
+The console handler resolves paths through `resolve_web_asset`. It serves
+ordinary GETs of up to 2 MiB with an independent four-slot limiter and preserves
+file headers on HEAD. Larger files and normal range requests use FileResponse.
+If the default pool is already full, small assets can return the entire file
+with status 200 instead of waiting for a range reader. See the
+[deployment guide](../deployment.md) for probe and recovery semantics.
+
 ### Model catalog and image compatibility
 
 `ModelCatalogService` defaults chat models to `gpt-5.6` and `auto` and retains

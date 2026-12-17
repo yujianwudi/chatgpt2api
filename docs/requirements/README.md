@@ -37,6 +37,8 @@ requirements may move to `archive/` after links and this index are updated.
   state filtering and single/batch controls (`pending-verification`).
 - [`0004-realcugan-image-upscale.md`](0004-realcugan-image-upscale.md) —
   Real-CUGAN image enlargement (`pending-verification`).
+- [`0005-runtime-readiness.md`](0005-runtime-readiness.md) — partial outage containment
+  (`pending-verification`).
 
 PRDs are planning evidence, never proof that the product already behaves as
 described.

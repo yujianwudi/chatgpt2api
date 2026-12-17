@@ -3,11 +3,12 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 from threading import Event
 
-from anyio.to_thread import current_default_thread_limiter
-from fastapi import FastAPI, HTTPException
+from anyio import CapacityLimiter, create_task_group
+from anyio.to_thread import current_default_thread_limiter, run_sync
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 
 from api import accounts, ai, image_tasks, prompts, system
 from api.errors import install_exception_handlers
@@ -25,10 +26,32 @@ from services.log_service import log_service
 from services.realtime_monitor_service import realtime_monitor_service
 from services.retention_cleanup_service import retention_cleanup_coordinator, start_retention_cleanup_scheduler
 from services.runtime_configuration import DEFAULT_THREAD_TOKENS, env_int
+from services.runtime_health import RuntimeHealth
 from utils.log import logger
 
 
 RETENTION_SHUTDOWN_TIMEOUT_SECS = 1.0
+MAX_INLINE_ASSET_BYTES = 2 * 1024 * 1024
+
+
+def _web_response(full_path: str, head: bool, ranged: bool) -> Response:
+    asset = resolve_web_asset(full_path)
+    if asset is None:
+        raise HTTPException(status_code=404, detail="Not Found")
+    try:
+        stat = asset.stat()
+        response = FileResponse(asset, stat_result=stat)
+        # Leave byte ranges and large downloads to Starlette. Ordinary console
+        # files must not go back through the shared limiter for stat/open/read.
+        if head or ranged or stat.st_size > MAX_INLINE_ASSET_BYTES:
+            return response
+        with asset.open("rb") as stream:
+            body = stream.read(stat.st_size + 1)
+        if len(body) != stat.st_size:
+            raise HTTPException(status_code=503, detail="Web asset changed during read")
+        return Response(body, headers=response.headers)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="Not Found") from None
 
 
 def _configure_threadpool() -> None:
@@ -47,6 +70,8 @@ def _configure_threadpool() -> None:
 
 def create_app() -> FastAPI:
     app_version = config.app_version
+    health = RuntimeHealth(account_service.probe_state_lock)
+    web_capacity = CapacityLimiter(4)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
@@ -95,22 +120,31 @@ def create_app() -> FastAPI:
         )
         backup_service.start()
         try:
-            yield
+            async with create_task_group() as monitors:
+                await monitors.start(health.watch)
+                try:
+                    yield
+                finally:
+                    monitors.cancel_scope.cancel()
         finally:
             stop_event.set()
-            thread.join(timeout=1)
-            dashboard_metrics_thread.join(timeout=1)
-            await run_in_threadpool(cleanup_thread.join, RETENTION_SHUTDOWN_TIMEOUT_SECS)
-            await run_in_threadpool(image_task_service.shutdown_cancel_pending_and_wait)
-            await run_in_threadpool(shutdown_genbox_push_service)
+            # Draining must not depend on getting a free request token.
+            shutdown = CapacityLimiter(1)
+            await run_sync(thread.join, 1, limiter=shutdown)
+            await run_sync(dashboard_metrics_thread.join, 1, limiter=shutdown)
+            await run_sync(cleanup_thread.join, RETENTION_SHUTDOWN_TIMEOUT_SECS, limiter=shutdown)
+            await run_sync(image_task_service.shutdown_cancel_pending_and_wait, limiter=shutdown)
+            await run_sync(shutdown_genbox_push_service, limiter=shutdown)
             try:
-                await run_in_threadpool(
+                await run_sync(
                     dashboard_metrics_service.sync_from_log_service,
                     log_service,
+                    limiter=shutdown,
                 )
             except Exception as exc:
                 logger.error({"event": "dashboard_metrics_shutdown_sync_failed", "error": str(exc)})
             backup_service.stop()
+
     app = FastAPI(title="chatgpt2api", version=app_version, lifespan=lifespan)
     install_exception_handlers(app)
     app.add_middleware(
@@ -121,17 +155,37 @@ def create_app() -> FastAPI:
         allow_headers=["*"],
         expose_headers=["X-Export-Requested", "X-Exported", "X-Skipped"],
     )
-    app.include_router(ai.create_router())
+
+    @app.get("/readyz", include_in_schema=False)
+    async def readiness():
+        return JSONResponse(
+            {"status": "ready" if health.ready else "unavailable"},
+            status_code=200 if health.ready else 503,
+            headers={"Cache-Control": "no-store"},
+        )
+
+    async def require_worker_capacity(request: Request) -> None:
+        if request.method == "POST" and health.stalled:
+            raise HTTPException(
+                status_code=503,
+                detail={"error": {"code": "service_busy", "message": "Service temporarily unavailable"}},
+                headers={"Retry-After": "5"},
+            )
+
+    admission = [Depends(require_worker_capacity)]
+    app.include_router(ai.create_router(), dependencies=admission)
     app.include_router(accounts.create_router())
-    app.include_router(image_tasks.create_router())
+    app.include_router(image_tasks.create_router(), dependencies=admission)
     app.include_router(prompts.create_router())
     app.include_router(system.create_router(app_version))
 
     @app.api_route("/{full_path:path}", methods=["GET", "HEAD"], include_in_schema=False)
-    async def serve_web(full_path: str):
-        asset = resolve_web_asset(full_path)
-        if asset is None:
-            raise HTTPException(status_code=404, detail="Not Found")
-        return FileResponse(asset)
+    async def serve_web(full_path: str, request: Request):
+        # A Range request may be answered with a complete 200 response. Do
+        # that for small assets if the standard range reader would queue.
+        ranged = "range" in request.headers and current_default_thread_limiter().available_tokens > 0
+        return await run_sync(
+            _web_response, full_path, request.method == "HEAD", ranged, limiter=web_capacity,
+        )
 
     return app

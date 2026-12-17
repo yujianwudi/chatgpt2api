@@ -94,11 +94,20 @@ class DatabaseStorageBackend(StorageBackend):
             finally:
                 session.close()
 
-    def _begin_write(self, session: Any) -> None:
-        if self.engine.dialect.name == "sqlite":
+    def _begin_transaction(self, session: Any, collection: StorageCollection, *, write: bool) -> None:
+        if self.engine.dialect.name == "sqlite" and write:
             # SQLite ignores SELECT FOR UPDATE. BEGIN IMMEDIATE serializes writers
             # before the revision is checked, preserving CAS semantics.
             session.execute(text("BEGIN IMMEDIATE"))
+        elif self.engine.dialect.name == "postgresql" and collection == "accounts":
+            # Both writes and error-recovery reads can run under the state lock.
+            # Keep explicit timeouts and never change the next pool user's session.
+            session.execute(text("""
+                SELECT set_config(parameter_name, fallback, true)
+                FROM (VALUES ('lock_timeout', '5s'), ('statement_timeout', '15s'))
+                    AS limits(parameter_name, fallback)
+                WHERE current_setting(parameter_name) = '0'
+            """))
 
     @staticmethod
     def _check_revision(
@@ -130,6 +139,7 @@ class DatabaseStorageBackend(StorageBackend):
         for _ in range(3):
             session = self.Session()
             try:
+                self._begin_transaction(session, collection, write=False)
                 before = session.execute(
                     select(StorageRevisionModel.version).where(
                         StorageRevisionModel.collection == collection
@@ -174,7 +184,7 @@ class DatabaseStorageBackend(StorageBackend):
 
         session = self.Session()
         try:
-            self._begin_write(session)
+            self._begin_transaction(session, collection, write=True)
             revision_row = self._locked_revision(session, collection)
             current_revision = self._revision_value(collection, revision_row.version)
             self._check_revision(collection, expected_revision, current_revision)
@@ -259,7 +269,7 @@ class DatabaseStorageBackend(StorageBackend):
 
         session = self.Session()
         try:
-            self._begin_write(session)
+            self._begin_transaction(session, collection, write=True)
             revision_row = self._locked_revision(session, collection)
             current_revision = self._revision_value(collection, revision_row.version)
             self._check_revision(

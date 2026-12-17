@@ -5,11 +5,12 @@ import json
 import time
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
+from contextlib import contextmanager, suppress
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from threading import Condition, Lock, Thread
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 from uuid import uuid4
 
 from services.account_credentials import (
@@ -41,6 +42,7 @@ from services.storage.base import (
 )
 from utils.diagnostics import sanitize_diagnostic_text
 from utils.helper import anonymize_token
+from utils.log import logger
 
 _RemoteCheckMarker = tuple[str, str, str, str, bool | None, str, str]
 _CredentialGeneration = tuple[str, str, str]
@@ -4143,6 +4145,32 @@ class AccountService:
                     },
                 )
 
+    def probe_state_lock(self, timeout: float) -> bool:
+        """A bounded readiness check, without reading or mutating any records."""
+        if not self._lock.acquire(timeout=timeout):
+            return False
+        self._lock.release()
+        return True
+
+    @contextmanager
+    def _image_result_lock(self) -> Iterator[None]:
+        requested = time.monotonic()
+        acquired = None
+        try:
+            with self._image_slot_condition:
+                acquired = time.monotonic()
+                yield
+        finally:
+            released = time.monotonic()
+            if acquired is not None and released - requested >= 1.0:
+                # Diagnostics must not fail a previously committed result.
+                with suppress(Exception):
+                    logger.warning({
+                        "event": "image_result_lock_slow",
+                        "wait_ms": int((acquired - requested) * 1000),
+                        "held_ms": int((released - acquired) * 1000),
+                    })
+
     def mark_image_result(
         self,
         access_token: str,
@@ -4162,7 +4190,7 @@ class AccountService:
         now = datetime.now(timezone.utc)
         should_verify_after_failure = False
         consumed_quota = success if quota_consumed is None else bool(quota_consumed)
-        with self._image_slot_condition:
+        with self._image_result_lock():
             access_token = self._resolve_access_token_locked(access_token)
             self._release_image_slot_locked(access_token)
             try:

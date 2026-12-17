@@ -64,6 +64,23 @@ curl -fsSL https://raw.githubusercontent.com/yukkcat/chatgpt2api/main/deploy/ins
 
 选择本地 PostgreSQL 时，脚本会自动生成并保存数据库密码，下载 `docker-compose.postgres.yml`，再与主 Compose 一起启动。重复运行安装脚本会复用已有密码。`CHATGPT2API_THREAD_TOKENS` 默认是 `120`，表示后端同步工作线程的并发容量，只要求正整数且不设置人为最高值；账号、代理和上游服务仍分别执行自己的并发限制。
 
+### 健康检查与局部超时
+
+- `GET /version` 只表示进程能处理内存请求。用 `GET /readyz` 检查最近一次后台探测的结果：200 为就绪，503 为未就绪。响应禁止缓存，不包含线程、配置或业务信息。
+- 每轮结束后间隔 2 秒，探测默认工作线程和状态锁。等候线程额度最多 1 秒，获得线程后尝试状态锁最多 0.5 秒，不读业务数据，也不调用上游。连续 4 次失败才暂停受影响路由的新提交，返回 503 和 `Retry-After: 5`。下一次探测成功后重新接收。不主动取消或重放已经受理的请求。
+- 构建镜像时会将 `deploy/healthcheck.py` 安装为 `/usr/local/bin/chatgpt2api-healthcheck.py`，依次检查版本、就绪状态和首页应用标记。每 15 秒检查一次，启动宽限期为 120 秒，单次总超时 8 秒，连续 3 次失败标为 `unhealthy`。该状态本身不会触发 Docker 自动重启。
+- 更换镜像后，须确认受管目录 `/app` 已包含本次应用代码。相同版本的镜像不会自动刷新旧运行卷。若自定义 Compose 仍用 `/version` 覆盖镜像健康检查，应移除旧覆盖并重建应用容器，或在新镜像上改用下面的探针命令。仅重启不会更新检查配置。回退时使用与应用版本匹配的探针。
+
+在使用新镜像的环境验证：
+
+```bash
+docker compose exec -T app python -I -B /usr/local/bin/chatgpt2api-healthcheck.py
+docker compose ps app
+docker compose logs --since 15m app
+```
+
+若首页能打开但就绪检查失败，先看 `runtime_stalled` 的原因、工作线程容量、排队数和脱敏栈摘要（持续异常时最多每分钟一次）。`worker_pool` 表示未及时取得工作线程，`state_lock` 表示取得线程后未及时取得锁，`probe_error` 表示探测执行异常。结合 `image_result_lock_slow` 的等待和持锁毫秒数以及数据库阻塞情况判断原因。恢复事件为 `runtime_recovered`。保留诊断后再决定是否人工重启；不要仅凭超时重投未确认结果的任务。
+
 ### Real-CUGAN 图片超分
 
 从 [Real-CUGAN 官方发布页](https://github.com/nihui/realcugan-ncnn-vulkan/releases/tag/20220728)
